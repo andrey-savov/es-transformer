@@ -64,6 +64,8 @@ class OptimizerConfig:
     groups: tuple[int, ...] = (GROUP_BODY, GROUP_HEAD)
     patience: int = 6
     eval_max_bytes: int | None = 256
+    val_max_bytes: int = 1024
+    val_checkpoints: int = 20
     mdl_guard: bool = True
     # Optional overrides applied uniformly to all groups when explicitly set
     init_scale: int | None = None
@@ -133,6 +135,56 @@ def _select_eval_data(
         start = blk_idx * ctx
         chunks.append(data[start : start + ctx])
     return b"".join(chunks)
+
+
+def _select_val_data(
+    data: bytes,
+    context_len: int,
+    eval_max_bytes: int | None,
+    val_max_bytes: int,
+) -> bytes:
+    """Deterministically sample up to `val_max_bytes` held-out blocks disjoint from `eval_data`.
+
+    Returns empty bytes when `eval_data` already covers `data` or no disjoint
+    full `context_len` blocks exist. Pure integer arithmetic.
+    """
+    if (
+        eval_max_bytes is None
+        or eval_max_bytes <= 0
+        or val_max_bytes <= 0
+        or len(data) <= eval_max_bytes
+    ):
+        return b""
+
+    ctx = max(1, int(context_len))
+    total_full_blocks = len(data) // ctx
+    eval_max_blocks = max(1, int(eval_max_bytes) // ctx)
+
+    if total_full_blocks <= eval_max_blocks:
+        return b""
+
+    if eval_max_blocks == 1:
+        eval_indices = {0}
+    else:
+        span = total_full_blocks - 1
+        denom = eval_max_blocks - 1
+        eval_indices = {(i * span) // denom for i in range(eval_max_blocks)}
+
+    avail = [b for b in range(total_full_blocks) if b not in eval_indices]
+    if not avail:
+        return b""
+
+    val_max_blocks = max(1, int(val_max_bytes) // ctx)
+    if len(avail) <= val_max_blocks:
+        chosen = avail
+    elif val_max_blocks == 1:
+        chosen = [avail[0]]
+    else:
+        v_span = len(avail) - 1
+        v_denom = val_max_blocks - 1
+        chosen = [avail[(i * v_span) // v_denom] for i in range(val_max_blocks)]
+
+    return b"".join(data[blk_idx * ctx : blk_idx * ctx + ctx] for blk_idx in chosen)
 
 
 def _evaluate_candidate(
@@ -581,19 +633,53 @@ def optimize_model(
                     active_mode_by_group[group] = modes[cur_pos + 1]
 
     # 6. Post-search optimal integer MDL prefix commit:
-    # Minimize loss_at_k * len(data) + k * BATCH_STEP_RECORD_BYTES * 8 * LOG_SCALE * len(eval_data)
+    # When a held-out validation slice is available (len(data) > eval_max_bytes),
+    # score evenly-spaced checkpoints along `accepted_steps` on `val_data` to
+    # prevent overfitting the small training proxy while guaranteeing MDL <= baseline.
     if config.mdl_guard and len(accepted_steps) > 0:
         data_len = len(data)
-        step_cost = int(BATCH_STEP_RECORD_BYTES) * 8 * int(LOG_SCALE) * len(eval_data)
-        best_k = 0
-        best_mdl = loss_after_k[0] * data_len
-        for k in range(1, len(accepted_steps) + 1):
-            mdl_k = loss_after_k[k] * data_len + k * step_cost
-            if mdl_k < best_mdl:
-                best_mdl = mdl_k
-                best_k = k
+        eval_step_cost = int(BATCH_STEP_RECORD_BYTES) * 8 * int(LOG_SCALE) * len(eval_data)
+        val_data = _select_val_data(
+            data, context_len, config.eval_max_bytes, int(config.val_max_bytes)
+        )
+        n_acc = len(accepted_steps)
 
-        if best_k < len(accepted_steps):
+        if len(val_data) > 0:
+            val_step_cost = int(BATCH_STEP_RECORD_BYTES) * 8 * int(LOG_SCALE) * len(val_data)
+            n_ckpts = max(1, int(config.val_checkpoints))
+            if n_acc <= n_ckpts:
+                checkpoint_set = set(range(1, n_acc + 1))
+            else:
+                checkpoint_set = {n_acc} | {
+                    (i * n_acc) // n_ckpts for i in range(1, n_ckpts + 1)
+                }
+                checkpoint_set.discard(0)
+
+            candidate.params = {k_name: arr.copy() for k_name, arr in initial_params.items()}
+            val_loss_0 = int(candidate.evaluate_sequence_loss(val_data)[0])
+            best_k = 0
+            best_mdl = val_loss_0 * data_len
+            eval_baseline_mdl = loss_after_k[0] * data_len
+
+            for k in range(1, n_acc + 1):
+                apply_batch_step(candidate, accepted_steps[k - 1])
+                if k in checkpoint_set:
+                    val_loss_k = int(candidate.evaluate_sequence_loss(val_data)[0])
+                    mdl_k = val_loss_k * data_len + k * val_step_cost
+                    eval_mdl_k = loss_after_k[k] * data_len + k * eval_step_cost
+                    if mdl_k < best_mdl and eval_mdl_k <= eval_baseline_mdl:
+                        best_mdl = mdl_k
+                        best_k = k
+        else:
+            best_k = 0
+            best_mdl = loss_after_k[0] * data_len
+            for k in range(1, n_acc + 1):
+                mdl_k = loss_after_k[k] * data_len + k * eval_step_cost
+                if mdl_k < best_mdl:
+                    best_mdl = mdl_k
+                    best_k = k
+
+        if best_k < n_acc:
             model.params = {k_name: arr.copy() for k_name, arr in initial_params.items()}
             accepted_steps = accepted_steps[:best_k]
             for rec in accepted_steps:
