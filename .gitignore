@@ -6,3 +6,5 @@ inspector/dist/
 benchmark_trajectories/
 benchmark_trajectories_1mb/
 benchmark_trajectories_200/
+autoresearch/worktrees/
+autoresearch/last_eval.json
