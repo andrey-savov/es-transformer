@@ -46,6 +46,49 @@ _BETA_FF: int = 32  # 32/256 = 0.125 in Q8
 # Super-batch size (in blocks) for memory-bounded evaluate_sequence_loss.
 _EVAL_BATCH_BLOCKS: int = 1024
 
+# Cached (causal_mask_4d, c_q12_4d) tables keyed by seq_len.
+_CAUSAL_ATTN_CACHE: dict[int, tuple[np.ndarray, np.ndarray]] = {}
+
+
+def _get_causal_attn_tables(seq_len: int) -> tuple[np.ndarray, np.ndarray]:
+    """Return cached `(causal_mask_4d, c_q12_4d)` for `seq_len` (zero floats)."""
+    cached = _CAUSAL_ATTN_CACHE.get(seq_len)
+    if cached is not None:
+        return cached
+    causal_mask = np.tril(np.ones((seq_len, seq_len), dtype=bool))
+    row_lens = np.arange(1, seq_len + 1, dtype=np.int64)[:, None]
+    c_q12 = np.where(causal_mask, Q12 // row_lens, np.int64(0))[None, None, :, :]
+    mask_4d = causal_mask[None, None, :, :]
+    cached = (mask_4d, c_q12)
+    _CAUSAL_ATTN_CACHE[seq_len] = cached
+    return cached
+
+
+@dataclass
+class _EvalChunkCache:
+    """Cached base-model activations for one super-batch of blocks."""
+
+    blocks: np.ndarray
+    targets: np.ndarray
+    x0: np.ndarray
+    h_norm: list[np.ndarray]
+    q_heads: list[np.ndarray]
+    k_heads: list[np.ndarray]
+    v_heads: list[np.ndarray]
+    attn_delta: list[np.ndarray]
+    mlp_hidden: list[np.ndarray]
+    mlp_out: list[np.ndarray]
+    x_out: list[np.ndarray]
+    h_final: np.ndarray
+
+
+@dataclass
+class EvalCache:
+    """Bit-exact cached forward-pass state for `evaluate_sequence_loss`."""
+
+    chunks: list[_EvalChunkCache]
+    base_loss: int
+
 
 @dataclass(frozen=True)
 class SASPConfig:
@@ -154,6 +197,9 @@ class SASPModel:
         h_norm: np.ndarray,
         layer: int,
         last_only: bool = False,
+        cached_q: np.ndarray | None = None,
+        cached_k: np.ndarray | None = None,
+        cached_v: np.ndarray | None = None,
     ) -> np.ndarray:
         """Shaped causal self-attention with uniform centering (no W_V / W_O).
 
@@ -167,9 +213,16 @@ class SASPModel:
         d_h = d_model // n_heads
         attn_scale = math.isqrt(d_h * Q8 * Q8)
 
-        k_all = int_linear(h_norm, self.params[f"{p}_w_k"])
-        k_heads = k_all.reshape(b_size, seq_len, n_heads, d_h).transpose(0, 2, 1, 3)
-        v_heads = h_norm.reshape(b_size, seq_len, n_heads, d_h).transpose(0, 2, 1, 3)
+        if cached_k is None:
+            k_all = int_linear(h_norm, self.params[f"{p}_w_k"])
+            k_heads = k_all.reshape(b_size, seq_len, n_heads, d_h).transpose(0, 2, 1, 3)
+        else:
+            k_heads = cached_k
+
+        if cached_v is None:
+            v_heads = h_norm.reshape(b_size, seq_len, n_heads, d_h).transpose(0, 2, 1, 3)
+        else:
+            v_heads = cached_v
 
         if last_only:
             q_last = int_linear(h_norm[:, -1:, :], self.params[f"{p}_w_q"])
@@ -187,24 +240,26 @@ class SASPModel:
             attn_delta = np.matmul(a_delta, v_heads) >> 12  # (B, H, 1, d_h)
             return attn_delta.transpose(0, 2, 1, 3).reshape(b_size, 1, d_model)
 
-        q_all = int_linear(h_norm, self.params[f"{p}_w_q"])
-        q_heads = q_all.reshape(b_size, seq_len, n_heads, d_h).transpose(0, 2, 1, 3)
+        if cached_q is None:
+            q_all = int_linear(h_norm, self.params[f"{p}_w_q"])
+            q_heads = q_all.reshape(b_size, seq_len, n_heads, d_h).transpose(0, 2, 1, 3)
+        else:
+            q_heads = cached_q
+
         # scores: (B, H, T, T)
         scores = np.matmul(q_heads, k_heads.transpose(0, 1, 3, 2)) // attn_scale
 
         # Causal mask: future positions (j > i) are strictly excluded.
-        causal_mask = np.tril(np.ones((seq_len, seq_len), dtype=bool))
+        mask_4d, c_q12 = _get_causal_attn_tables(seq_len)
         neg_inf = np.int64(-(1 << 50))
-        masked_scores = np.where(causal_mask[None, None, :, :], scores, neg_inf)
+        masked_scores = np.where(mask_4d, scores, neg_inf)
         max_s = np.max(masked_scores, axis=-1, keepdims=True)
         shifted = max_s - masked_scores
         np.clip(shifted, 0, EXP_LUT_MAX, out=shifted)
-        weights = np.where(causal_mask[None, None, :, :], EXP_LUT[shifted], np.int64(0))
+        weights = np.where(mask_4d, EXP_LUT[shifted], np.int64(0))
         w_sum = np.sum(weights, axis=-1, keepdims=True, dtype=np.int64)
         a_q12 = (weights * Q12) // w_sum  # (B, H, T, T)
 
-        row_lens = np.arange(1, seq_len + 1, dtype=np.int64)[:, None]
-        c_q12 = np.where(causal_mask, Q12 // row_lens, np.int64(0))[None, None, :, :]
         a_delta = (_ATTN_BETA * a_q12 - _ATTN_GAMMA * c_q12) >> 8
         attn_delta = np.matmul(a_delta, v_heads) >> 12  # (B, H, T, d_h)
         return attn_delta.transpose(0, 2, 1, 3).reshape(b_size, seq_len, d_model)
@@ -449,3 +504,336 @@ class SASPModel:
 
         total_loss = fixed_point_nll_bits(probs, tokens)
         return total_loss, probs
+
+    def _compute_layer_cache(
+        self,
+        h_norm: np.ndarray,
+        layer: int,
+        cached_q: np.ndarray | None = None,
+        cached_k: np.ndarray | None = None,
+        cached_v: np.ndarray | None = None,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """Compute attention heads and output for one layer, returning `(q, k, v, attn_delta)`."""
+        cfg = self.config
+        p = f"layer{layer}"
+        b_size, seq_len, d_model = h_norm.shape
+        n_heads = cfg.n_heads
+        d_h = d_model // n_heads
+        attn_scale = math.isqrt(d_h * Q8 * Q8)
+
+        if cached_k is None:
+            k_all = int_linear(h_norm, self.params[f"{p}_w_k"])
+            k_heads = k_all.reshape(b_size, seq_len, n_heads, d_h).transpose(0, 2, 1, 3)
+        else:
+            k_heads = cached_k
+
+        if cached_v is None:
+            v_heads = h_norm.reshape(b_size, seq_len, n_heads, d_h).transpose(0, 2, 1, 3)
+        else:
+            v_heads = cached_v
+
+        if cached_q is None:
+            q_all = int_linear(h_norm, self.params[f"{p}_w_q"])
+            q_heads = q_all.reshape(b_size, seq_len, n_heads, d_h).transpose(0, 2, 1, 3)
+        else:
+            q_heads = cached_q
+
+        scores = np.matmul(q_heads, k_heads.transpose(0, 1, 3, 2)) // attn_scale
+        mask_4d, c_q12 = _get_causal_attn_tables(seq_len)
+        neg_inf = np.int64(-(1 << 50))
+        masked_scores = np.where(mask_4d, scores, neg_inf)
+        max_s = np.max(masked_scores, axis=-1, keepdims=True)
+        shifted = max_s - masked_scores
+        np.clip(shifted, 0, EXP_LUT_MAX, out=shifted)
+        weights = np.where(mask_4d, EXP_LUT[shifted], np.int64(0))
+        w_sum = np.sum(weights, axis=-1, keepdims=True, dtype=np.int64)
+        a_q12 = (weights * Q12) // w_sum
+        a_delta = (_ATTN_BETA * a_q12 - _ATTN_GAMMA * c_q12) >> 8
+        attn_delta = (np.matmul(a_delta, v_heads) >> 12).transpose(0, 2, 1, 3).reshape(
+            b_size, seq_len, d_model
+        )
+        return q_heads, k_heads, v_heads, attn_delta
+
+    def _head_loss_from_h_final(
+        self, h_final: np.ndarray, targets: np.ndarray
+    ) -> int:
+        """Compute exact integer sequence NLL from `h_final` via `lm_head` + softmax."""
+        logits = int_linear(h_final, self.params["lm_head"])
+        if self.unigram_bias is not None:
+            logits = logits + self.unigram_bias
+        probs = deterministic_softmax(logits)
+        return fixed_point_nll_bits(probs.reshape(-1, self.config.vocab_size), targets)
+
+    def _first_affected_stage(
+        self, changed_keys: set[str] | frozenset[str]
+    ) -> tuple[bool, int]:
+        """Return `(embed_changed, first_layer)` for a set of modified parameter keys."""
+        embed_changed = ("wte" in changed_keys) or ("wpe" in changed_keys)
+        if embed_changed:
+            return True, 0
+        n_layers = self.config.n_layers
+        for layer in range(n_layers):
+            p = f"layer{layer}"
+            if (
+                f"{p}_w_q" in changed_keys
+                or f"{p}_w_k" in changed_keys
+                or f"{p}_w_ff1" in changed_keys
+                or f"{p}_w_ff2" in changed_keys
+            ):
+                return False, layer
+        return False, n_layers
+
+    def build_eval_cache(self, data: bytes) -> EvalCache:
+        """Build bit-exact cached per-layer activations for `data` under current params."""
+        n = len(data)
+        if n == 0:
+            return EvalCache(chunks=[], base_loss=0)
+
+        cfg = self.config
+        tokens = np.frombuffer(data, dtype=np.uint8).astype(np.int64)
+        ctx_len = cfg.context_len
+        n_full = n // ctx_len
+        rem = n % ctx_len
+
+        raw_chunks: list[tuple[np.ndarray, np.ndarray]] = []
+        if n_full > 0:
+            full_blocks = tokens[: n_full * ctx_len].reshape(n_full, ctx_len)
+            for start in range(0, n_full, _EVAL_BATCH_BLOCKS):
+                end = min(start + _EVAL_BATCH_BLOCKS, n_full)
+                raw_chunks.append(
+                    (full_blocks[start:end], tokens[start * ctx_len : end * ctx_len])
+                )
+        if rem > 0:
+            raw_chunks.append((tokens[n_full * ctx_len :][None, :], tokens[n_full * ctx_len :]))
+
+        chunks: list[_EvalChunkCache] = []
+        total_loss = 0
+        for blocks, targets in raw_chunks:
+            x0 = self._embed_bos_prefixed_batch(blocks)
+            x = x0
+            h_norms: list[np.ndarray] = []
+            q_list: list[np.ndarray] = []
+            k_list: list[np.ndarray] = []
+            v_list: list[np.ndarray] = []
+            attn_deltas: list[np.ndarray] = []
+            mlp_hiddens: list[np.ndarray] = []
+            mlp_outs: list[np.ndarray] = []
+            x_outs: list[np.ndarray] = []
+
+            for layer in range(cfg.n_layers):
+                p = f"layer{layer}"
+                h_norm = int_rmsnorm(x)
+                q_h, k_h, v_h, attn_delta = self._compute_layer_cache(h_norm, layer)
+                mlp_hidden = int_linear(h_norm, self.params[f"{p}_w_ff1"])
+                np.maximum(mlp_hidden, 0, out=mlp_hidden)
+                mlp_out = int_linear(mlp_hidden, self.params[f"{p}_w_ff2"])
+                x = x + attn_delta + ((_BETA_FF * mlp_out) >> 8)
+                np.clip(x, -_ACT_CLIP, _ACT_CLIP, out=x)
+
+                h_norms.append(h_norm)
+                q_list.append(q_h)
+                k_list.append(k_h)
+                v_list.append(v_h)
+                attn_deltas.append(attn_delta)
+                mlp_hiddens.append(mlp_hidden)
+                mlp_outs.append(mlp_out)
+                x_outs.append(x)
+
+            h_final = int_rmsnorm(x)
+            total_loss += self._head_loss_from_h_final(h_final, targets)
+            chunks.append(
+                _EvalChunkCache(
+                    blocks=blocks,
+                    targets=targets,
+                    x0=x0,
+                    h_norm=h_norms,
+                    q_heads=q_list,
+                    k_heads=k_list,
+                    v_heads=v_list,
+                    attn_delta=attn_deltas,
+                    mlp_hidden=mlp_hiddens,
+                    mlp_out=mlp_outs,
+                    x_out=x_outs,
+                    h_final=h_final,
+                )
+            )
+
+        return EvalCache(chunks=chunks, base_loss=total_loss)
+
+    def evaluate_loss_from_cache(
+        self, cache: EvalCache, changed_keys: set[str] | frozenset[str]
+    ) -> int:
+        """Evaluate bit-exact sequence NLL reusing cached activations for untouched layers."""
+        if not cache.chunks:
+            return 0
+        if not changed_keys:
+            return cache.base_loss
+
+        cfg = self.config
+        n_layers = cfg.n_layers
+        embed_changed, first_layer = self._first_affected_stage(changed_keys)
+
+        total_loss = 0
+        if not embed_changed and first_layer == n_layers:
+            for chunk in cache.chunks:
+                total_loss += self._head_loss_from_h_final(chunk.h_final, chunk.targets)
+            return total_loss
+
+        for chunk in cache.chunks:
+            if embed_changed:
+                x = self._embed_bos_prefixed_batch(chunk.blocks)
+                dirty = True
+            else:
+                x = chunk.x0 if first_layer == 0 else chunk.x_out[first_layer - 1]
+                dirty = False
+
+            for layer in range(first_layer, n_layers):
+                if dirty:
+                    h_norm = int_rmsnorm(x)
+                    attn_delta = self._shaped_causal_attention(
+                        h_norm, layer, last_only=False
+                    )
+                    mlp_out = self._parallel_mlp(h_norm, layer)
+                    x = x + attn_delta + ((_BETA_FF * mlp_out) >> 8)
+                    np.clip(x, -_ACT_CLIP, _ACT_CLIP, out=x)
+                else:
+                    p = f"layer{layer}"
+                    q_ch = f"{p}_w_q" in changed_keys
+                    k_ch = f"{p}_w_k" in changed_keys
+                    ff1_ch = f"{p}_w_ff1" in changed_keys
+                    ff2_ch = f"{p}_w_ff2" in changed_keys
+                    h_norm = chunk.h_norm[layer]
+
+                    if q_ch or k_ch:
+                        attn_delta = self._shaped_causal_attention(
+                            h_norm,
+                            layer,
+                            last_only=False,
+                            cached_q=None if q_ch else chunk.q_heads[layer],
+                            cached_k=None if k_ch else chunk.k_heads[layer],
+                            cached_v=chunk.v_heads[layer],
+                        )
+                    else:
+                        attn_delta = chunk.attn_delta[layer]
+
+                    if ff1_ch:
+                        mlp_out = self._parallel_mlp(h_norm, layer)
+                    elif ff2_ch:
+                        mlp_out = int_linear(
+                            chunk.mlp_hidden[layer], self.params[f"{p}_w_ff2"]
+                        )
+                    else:
+                        mlp_out = chunk.mlp_out[layer]
+
+                    x = x + attn_delta + ((_BETA_FF * mlp_out) >> 8)
+                    np.clip(x, -_ACT_CLIP, _ACT_CLIP, out=x)
+                    dirty = True
+
+            h_final = int_rmsnorm(x)
+            total_loss += self._head_loss_from_h_final(h_final, chunk.targets)
+
+        return total_loss
+
+    def update_eval_cache(
+        self,
+        cache: EvalCache,
+        changed_keys: set[str] | frozenset[str],
+        new_loss: int | None = None,
+    ) -> None:
+        """Incrementally update `cache` in-place after committing `changed_keys`."""
+        if not cache.chunks or not changed_keys:
+            if new_loss is not None:
+                cache.base_loss = new_loss
+            return
+
+        cfg = self.config
+        n_layers = cfg.n_layers
+        embed_changed, first_layer = self._first_affected_stage(changed_keys)
+
+        if not embed_changed and first_layer == n_layers:
+            if new_loss is not None:
+                cache.base_loss = new_loss
+            else:
+                total_loss = 0
+                for chunk in cache.chunks:
+                    total_loss += self._head_loss_from_h_final(
+                        chunk.h_final, chunk.targets
+                    )
+                cache.base_loss = total_loss
+            return
+
+        total_loss = 0
+        for chunk in cache.chunks:
+            if embed_changed:
+                chunk.x0 = self._embed_bos_prefixed_batch(chunk.blocks)
+                x = chunk.x0
+                dirty = True
+            else:
+                x = chunk.x0 if first_layer == 0 else chunk.x_out[first_layer - 1]
+                dirty = False
+
+            for layer in range(first_layer, n_layers):
+                p = f"layer{layer}"
+                if dirty:
+                    h_norm = int_rmsnorm(x)
+                    q_h, k_h, v_h, attn_delta = self._compute_layer_cache(h_norm, layer)
+                    mlp_hidden = int_linear(h_norm, self.params[f"{p}_w_ff1"])
+                    np.maximum(mlp_hidden, 0, out=mlp_hidden)
+                    mlp_out = int_linear(mlp_hidden, self.params[f"{p}_w_ff2"])
+                    x = x + attn_delta + ((_BETA_FF * mlp_out) >> 8)
+                    np.clip(x, -_ACT_CLIP, _ACT_CLIP, out=x)
+
+                    chunk.h_norm[layer] = h_norm
+                    chunk.q_heads[layer] = q_h
+                    chunk.k_heads[layer] = k_h
+                    chunk.v_heads[layer] = v_h
+                    chunk.attn_delta[layer] = attn_delta
+                    chunk.mlp_hidden[layer] = mlp_hidden
+                    chunk.mlp_out[layer] = mlp_out
+                    chunk.x_out[layer] = x
+                else:
+                    q_ch = f"{p}_w_q" in changed_keys
+                    k_ch = f"{p}_w_k" in changed_keys
+                    ff1_ch = f"{p}_w_ff1" in changed_keys
+                    ff2_ch = f"{p}_w_ff2" in changed_keys
+                    h_norm = chunk.h_norm[layer]
+
+                    if q_ch or k_ch:
+                        q_h, k_h, v_h, attn_delta = self._compute_layer_cache(
+                            h_norm,
+                            layer,
+                            cached_q=None if q_ch else chunk.q_heads[layer],
+                            cached_k=None if k_ch else chunk.k_heads[layer],
+                            cached_v=chunk.v_heads[layer],
+                        )
+                        chunk.q_heads[layer] = q_h
+                        chunk.k_heads[layer] = k_h
+                        chunk.v_heads[layer] = v_h
+                        chunk.attn_delta[layer] = attn_delta
+                    else:
+                        attn_delta = chunk.attn_delta[layer]
+
+                    if ff1_ch:
+                        mlp_hidden = int_linear(h_norm, self.params[f"{p}_w_ff1"])
+                        np.maximum(mlp_hidden, 0, out=mlp_hidden)
+                        mlp_out = int_linear(mlp_hidden, self.params[f"{p}_w_ff2"])
+                        chunk.mlp_hidden[layer] = mlp_hidden
+                        chunk.mlp_out[layer] = mlp_out
+                    elif ff2_ch:
+                        mlp_out = int_linear(
+                            chunk.mlp_hidden[layer], self.params[f"{p}_w_ff2"]
+                        )
+                        chunk.mlp_out[layer] = mlp_out
+                    else:
+                        mlp_out = chunk.mlp_out[layer]
+
+                    x = x + attn_delta + ((_BETA_FF * mlp_out) >> 8)
+                    np.clip(x, -_ACT_CLIP, _ACT_CLIP, out=x)
+                    chunk.x_out[layer] = x
+                    dirty = True
+
+            chunk.h_final = int_rmsnorm(x)
+            if new_loss is None:
+                total_loss += self._head_loss_from_h_final(chunk.h_final, chunk.targets)
+
+        cache.base_loss = new_loss if new_loss is not None else total_loss

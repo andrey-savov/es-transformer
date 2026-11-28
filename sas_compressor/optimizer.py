@@ -32,7 +32,11 @@ from sas_compressor.perturbations import (
     MODE_MEDIUM_SPARSE,
     MODE_ULTRA_SPARSE,
     BatchStepRecord,
+    _generate_single_matrix_delta,
+    _group_matrix_names,
     apply_batch_step,
+    decode_sign_mask,
+    derive_sub_seeds,
     encode_sign_mask,
 )
 from sas_compressor.primitives import LOG_SCALE
@@ -147,6 +151,53 @@ def _evaluate_candidate(
     return int(loss)
 
 
+def _apply_cached_deltas(
+    candidate,
+    base_params: dict[str, np.ndarray],
+    deltas_by_k: list[tuple[str, np.ndarray]],
+    sign_mask: int,
+    scale: int,
+) -> set[str]:
+    """Reset `candidate.params` to `base_params` and apply pre-generated deltas.
+
+    100% bit-identical to `apply_batch_step`, returning the set of touched keys.
+    """
+    candidate.params = dict(base_params)
+    signs = decode_sign_mask(sign_mask)
+    scale_i32 = np.int32(int(scale))
+    accum: dict[str, np.ndarray] = {}
+    for k in range(BATCH_K):
+        sign_k = signs[k]
+        if sign_k == 0:
+            continue
+        key, base_noise = deltas_by_k[k]
+        if base_noise.size == 0:
+            continue
+        contrib = (np.int32(sign_k) * scale_i32) * base_noise
+        if key in accum:
+            accum[key] = accum[key] + contrib
+        else:
+            accum[key] = contrib
+
+    for key, delta in accum.items():
+        w = base_params[key].astype(np.int32)
+        candidate.params[key] = np.clip(w + delta, -127, 127).astype(np.int8)
+    return set(accum.keys())
+
+
+def _score_candidate(
+    candidate,
+    eval_cache,
+    changed_keys: set[str],
+    eval_data: bytes,
+) -> int:
+    """Score `candidate` using cached activations when available."""
+    if eval_cache is not None:
+        return int(candidate.evaluate_loss_from_cache(eval_cache, changed_keys))
+    loss, _ = candidate.evaluate_sequence_loss(eval_data)
+    return int(loss)
+
+
 def optimize_model(
     model,
     data: bytes,
@@ -174,7 +225,15 @@ def optimize_model(
     context_len = int(getattr(model_cfg, "context_len", 32)) if model_cfg is not None else 32
     eval_data = _select_eval_data(data, context_len, config.eval_max_bytes)
 
-    initial_loss = int(model.evaluate_sequence_loss(eval_data)[0])
+    use_cache = hasattr(model, "build_eval_cache") and hasattr(
+        model, "evaluate_loss_from_cache"
+    )
+    if use_cache:
+        eval_cache = model.build_eval_cache(eval_data)
+        initial_loss = int(eval_cache.base_loss)
+    else:
+        eval_cache = None
+        initial_loss = int(model.evaluate_sequence_loss(eval_data)[0])
     if config.max_steps <= 0:
         return OptimizationResult(
             accepted_steps=[],
@@ -216,6 +275,9 @@ def optimize_model(
 
     # Snapshot initial weights for post-search optimal MDL prefix replay
     initial_params = {k: v.copy() for k, v in model.params.items()}
+    matrix_names_by_group: dict[int, list[str]] = {
+        g: _group_matrix_names(model, g) for g in groups
+    }
 
     # Independent persistent state per (group, mode)
     scale_by_gm: dict[tuple[int, int], int] = {
@@ -278,30 +340,41 @@ def optimize_model(
         g_max_scale = max_scale_by_group[group]
         loss_before = best_loss
         base_params = model.params
+        matrix_names = matrix_names_by_group[group]
 
         # 3. Mini-Batch ES: K = 8 antithetic (+1 / -1) probes
+        sub_seeds = derive_sub_seeds(master_seed)
+        deltas_by_k: list[tuple[str, np.ndarray]] = []
         winners_list: list[tuple[int, int, int, int]] = []
         all_zero_delta = True
         best_probe_loss = -1
+        scale_i32 = np.int32(int(s))
 
         for k in range(BATCH_K):
-            rec_pos = BatchStepRecord(
-                master_seed=master_seed,
-                sign_mask=encode_sign_mask({k: 1}),
-                scale=s,
-                group=group,
-                mode=mode,
+            key_k, base_noise_k = _generate_single_matrix_delta(
+                base_params, matrix_names, sub_seeds[k], mode
             )
-            loss_pos = _evaluate_candidate(candidate, base_params, rec_pos, eval_data)
+            deltas_by_k.append((key_k, base_noise_k))
 
-            rec_neg = BatchStepRecord(
-                master_seed=master_seed,
-                sign_mask=encode_sign_mask({k: -1}),
-                scale=s,
-                group=group,
-                mode=mode,
-            )
-            loss_neg = _evaluate_candidate(candidate, base_params, rec_neg, eval_data)
+            if base_noise_k.size == 0:
+                loss_pos = best_loss
+                loss_neg = best_loss
+            else:
+                w_i32 = base_params[key_k].astype(np.int32)
+                scaled_delta = scale_i32 * base_noise_k
+                changed_k = {key_k}
+
+                candidate.params = dict(base_params)
+                candidate.params[key_k] = np.clip(
+                    w_i32 + scaled_delta, -127, 127
+                ).astype(np.int8)
+                loss_pos = _score_candidate(candidate, eval_cache, changed_k, eval_data)
+
+                candidate.params = dict(base_params)
+                candidate.params[key_k] = np.clip(
+                    w_i32 - scaled_delta, -127, 127
+                ).astype(np.int8)
+                loss_neg = _score_candidate(candidate, eval_cache, changed_k, eval_data)
 
             if loss_pos != best_loss or loss_neg != best_loss:
                 all_zero_delta = False
@@ -373,30 +446,32 @@ def optimize_model(
 
             single_mask = encode_sign_mask({top_winners[0][1]: top_winners[0][2]})
             single_loss = top_winners[0][3]
+            single_keys = {deltas_by_k[top_winners[0][1]][0]}
 
             if m_count >= 2:
                 combined_mask = encode_sign_mask(
                     {k_idx: sign_k for _, k_idx, sign_k, _ in top_winners}
                 )
-                rec_comb = BatchStepRecord(
-                    master_seed=master_seed,
-                    sign_mask=combined_mask,
-                    scale=s,
-                    group=group,
-                    mode=mode,
+                comb_keys = _apply_cached_deltas(
+                    candidate, base_params, deltas_by_k, combined_mask, s
                 )
-                comb_loss = _evaluate_candidate(candidate, base_params, rec_comb, eval_data)
+                comb_loss = _score_candidate(
+                    candidate, eval_cache, comb_keys, eval_data
+                )
                 if comb_loss < single_loss:
                     best_mask = combined_mask
                     best_mask_loss = comb_loss
+                    best_changed_keys = comb_keys
                     chosen_winners = m_count
                 else:
                     best_mask = single_mask
                     best_mask_loss = single_loss
+                    best_changed_keys = single_keys
                     chosen_winners = 1
             else:
                 best_mask = single_mask
                 best_mask_loss = single_loss
+                best_changed_keys = single_keys
                 chosen_winners = 1
 
             # Line search: double probe up to group max_scale + midpoint on overshoot
@@ -412,38 +487,48 @@ def optimize_model(
 
             s2 = min(g_max_scale, s * 2)
             if s2 > s:
-                rec_s2 = BatchStepRecord(
-                    master_seed=master_seed,
-                    sign_mask=best_mask,
-                    scale=s2,
-                    group=group,
-                    mode=mode,
+                s2_keys = _apply_cached_deltas(
+                    candidate, base_params, deltas_by_k, best_mask, s2
                 )
-                loss_s2 = _evaluate_candidate(candidate, base_params, rec_s2, eval_data)
+                loss_s2 = _score_candidate(candidate, eval_cache, s2_keys, eval_data)
                 if loss_s2 < best_cand_loss:
-                    best_cand_rec = rec_s2
+                    best_cand_rec = BatchStepRecord(
+                        master_seed=master_seed,
+                        sign_mask=best_mask,
+                        scale=s2,
+                        group=group,
+                        mode=mode,
+                    )
                     best_cand_loss = loss_s2
+                    best_changed_keys = s2_keys
                 else:
                     backtracked = True
                     if s >= 2:
                         s_mid = s + (s // 2)
                         if s < s_mid < s2:
-                            rec_mid = BatchStepRecord(
-                                master_seed=master_seed,
-                                sign_mask=best_mask,
-                                scale=s_mid,
-                                group=group,
-                                mode=mode,
+                            mid_keys = _apply_cached_deltas(
+                                candidate, base_params, deltas_by_k, best_mask, s_mid
                             )
-                            loss_mid = _evaluate_candidate(
-                                candidate, base_params, rec_mid, eval_data
+                            loss_mid = _score_candidate(
+                                candidate, eval_cache, mid_keys, eval_data
                             )
                             if loss_mid < best_cand_loss:
-                                best_cand_rec = rec_mid
+                                best_cand_rec = BatchStepRecord(
+                                    master_seed=master_seed,
+                                    sign_mask=best_mask,
+                                    scale=s_mid,
+                                    group=group,
+                                    mode=mode,
+                                )
                                 best_cand_loss = loss_mid
+                                best_changed_keys = mid_keys
 
             delta_loss = best_loss - best_cand_loss
             apply_batch_step(model, best_cand_rec)
+            if eval_cache is not None:
+                model.update_eval_cache(
+                    eval_cache, best_changed_keys, new_loss=best_cand_loss
+                )
             accepted_steps.append(best_cand_rec)
             best_loss = best_cand_loss
             loss_after_k.append(best_loss)
