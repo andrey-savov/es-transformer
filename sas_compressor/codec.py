@@ -74,26 +74,17 @@ def compress_with_stats(
         full_blocks = arr[: num_full * ctx_len].reshape(num_full, ctx_len)
         for start in range(0, num_full, _SUPER_BATCH_BLOCKS):
             batch = full_blocks[start : start + _SUPER_BATCH_BLOCKS]
-            b_size = batch.shape[0]
-            kv_cache = model.init_kv_cache(b_size)
-            prev_tokens = None
+            block_probs = model.predict_block_probs_batch(batch)
             for pos in range(ctx_len):
-                probs = model.step_probs_batch(prev_tokens, pos, kv_cache)
-                cdfs = probs_to_cdf(probs)
-                syms = batch[:, pos]
-                encoder.encode_symbols(cdfs, syms)
-                prev_tokens = syms
+                cdfs = probs_to_cdf(block_probs[:, pos, :])
+                encoder.encode_symbols(cdfs, batch[:, pos])
 
     if rem > 0:
         tail = arr[num_full * ctx_len :].reshape(1, rem)
-        kv_cache = model.init_kv_cache(1)
-        prev_tokens = None
+        tail_probs = model.predict_block_probs_batch(tail)
         for pos in range(rem):
-            probs = model.step_probs_batch(prev_tokens, pos, kv_cache)
-            cdfs = probs_to_cdf(probs)
-            syms = tail[:, pos]
-            encoder.encode_symbols(cdfs, syms)
-            prev_tokens = syms
+            cdfs = probs_to_cdf(tail_probs[:, pos, :])
+            encoder.encode_symbols(cdfs, tail[:, pos])
 
     payload = encoder.finish()
     blob = pack_bitstream(

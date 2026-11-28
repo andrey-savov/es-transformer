@@ -224,6 +224,10 @@ def int_linear(
 ) -> np.ndarray:
     """Exact int64 matrix multiply with math.isqrt fan-in scaling.
 
+    Uses a provably overflow-safe `int32` fast-path via `np.einsum` whenever
+    `max(|x|) * max(|w|) * d_in < 2**31`, falling back to `int64` otherwise.
+    100% bit-identical to `(x_i64 @ w_i64) // scale` with zero floats.
+
     Args:
         x: integer array of shape (..., d_in).
         w: integer weight matrix of shape (d_in, d_out).
@@ -232,16 +236,52 @@ def int_linear(
     Returns:
         int64 array of shape (..., d_out).
     """
-    x_i64 = np.asarray(x, dtype=np.int64)
-    w_i64 = np.asarray(w, dtype=np.int64)
-    if w_i64.ndim != 2:
+    x_arr = np.asarray(x)
+    w_arr = np.asarray(w)
+    if w_arr.ndim != 2:
         raise ValueError("w must be 2D (d_in, d_out)")
-    d_in = w_i64.shape[0]
+    d_in, d_out = w_arr.shape
     if d_in < 1:
         raise ValueError("d_in must be >= 1")
 
     scale = math.isqrt(d_in * Q7 * Q7)
-    out = (x_i64 @ w_i64) // scale
+    orig_prefix = x_arr.shape[:-1]
+    x_2d = x_arr.reshape(-1, d_in)
+
+    use_i32 = False
+    if x_2d.size > 0 and w_arr.size > 0:
+        if w_arr.dtype == np.int8:
+            w_abs_max = 128
+        else:
+            w_min = int(w_arr.min())
+            w_max = int(w_arr.max())
+            w_abs_max = -w_min if -w_min > w_max else w_max
+        x_min = int(x_2d.min())
+        x_max = int(x_2d.max())
+        x_abs_max = -x_min if -x_min > x_max else x_max
+        if (
+            x_abs_max < 2147483648
+            and w_abs_max < 2147483648
+            and x_abs_max * w_abs_max * d_in < 2147483648
+        ):
+            use_i32 = True
+
+    if use_i32:
+        prod = np.einsum(
+            "ij,jk->ik",
+            x_2d.astype(np.int32, copy=False),
+            w_arr.astype(np.int32, copy=False),
+        )
+        out = (prod // np.int32(scale)).astype(np.int64)
+    else:
+        prod = np.einsum(
+            "ij,jk->ik",
+            x_2d.astype(np.int64, copy=False),
+            w_arr.astype(np.int64, copy=False),
+        )
+        out = prod // scale
+
+    out = out.reshape(orig_prefix + (d_out,))
     if bias is not None:
         out = out + np.asarray(bias, dtype=np.int64)
     return out
