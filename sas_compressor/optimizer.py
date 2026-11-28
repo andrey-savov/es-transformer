@@ -62,7 +62,7 @@ class OptimizerConfig:
     )
     groups: tuple[int, ...] = (GROUP_BODY, GROUP_HEAD)
     patience: int = 6
-    eval_max_bytes: int | None = 1024
+    eval_max_bytes: int | None = 256
     mdl_guard: bool = True
     # Optional overrides applied uniformly to all groups when explicitly set
     init_scale: int | None = None
