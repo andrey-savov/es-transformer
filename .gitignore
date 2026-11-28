@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+.pytest_cache/
+inspector/node_modules/
+inspector/dist/
+benchmark_trajectories/
+benchmark_trajectories_1mb/
+benchmark_trajectories_200/
