@@ -51,9 +51,9 @@ class OptimizerConfig:
     body_init_scale: int = 8
     body_max_scale: int = 64
     head_init_scale: int = 4
-    head_max_scale: int = 16
+    head_max_scale: int = 32
     min_scale: int = 1
-    body_prob_pct: int = 80
+    body_prob_pct: int = 50
     active_k: int = 4
     max_winners: int = 4
     mode_schedule: tuple[int, ...] = (
