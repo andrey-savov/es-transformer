@@ -42,7 +42,7 @@ _ACT_CLIP: int = 1 << 20
 # Fixed Q8 shaping constants for true-outer-residual SAS-P attention & MLP.
 _ATTN_BETA: int = 256
 _ATTN_GAMMA: int = 256
-_BETA_FF: int = 32  # 32/256 = 0.125 in Q8
+_BETA_FF: int = 128  # 128/256 = 0.5 in Q8
 # Super-batch size (in blocks) for memory-bounded evaluate_sequence_loss.
 _EVAL_BATCH_BLOCKS: int = 1024
 
@@ -139,7 +139,7 @@ class SASPModel:
             params[f"{p}_w_ff1"] = rand_w((cfg.d_model, cfg.d_ff), 8)
             params[f"{p}_w_ff2"] = rand_w((cfg.d_ff, cfg.d_model), 8)
 
-        params["lm_head"] = rand_w((cfg.d_model, cfg.vocab_size), 4)
+        params["lm_head"] = rand_w((cfg.d_model, cfg.vocab_size), 1)
         return params
 
     def body_matrix_names(self) -> list[str]:
