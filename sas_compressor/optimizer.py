@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import csv
 import os
+import time
 from collections import deque
 from dataclasses import dataclass
 
@@ -62,6 +63,8 @@ class OptimizerConfig:
     # Optional overrides applied uniformly to all groups when explicitly set
     init_scale: int | None = None
     max_scale: int | None = None
+    # Optional wall-clock optimization budget in seconds (outer step-loop stop only)
+    time_budget_s: float | None = None
 
 
 @dataclass
@@ -236,8 +239,15 @@ def optimize_model(
     trajectory: list[TrajectoryEntry] = []
 
     candidate = model.clone()
+    deadline = (
+        time.monotonic() + float(config.time_budget_s)
+        if config.time_budget_s is not None
+        else None
+    )
 
     for step in range(int(config.max_steps)):
+        if deadline is not None and time.monotonic() >= deadline:
+            break
         master_seed = (int(config.base_seed) + step) & 0xFFFFFFFF
 
         # 1. Select parameter group (~80% body / ~20% head)
