@@ -54,6 +54,7 @@ class OptimizerConfig:
     head_max_scale: int = 16
     min_scale: int = 1
     body_prob_pct: int = 80
+    active_k: int = 4
     max_winners: int = 4
     mode_schedule: tuple[int, ...] = (
         MODE_COARSE_SPARSE,
@@ -166,7 +167,7 @@ def _apply_cached_deltas(
     signs = decode_sign_mask(sign_mask)
     scale_i32 = np.int32(int(scale))
     accum: dict[str, np.ndarray] = {}
-    for k in range(BATCH_K):
+    for k in range(len(deltas_by_k)):
         sign_k = signs[k]
         if sign_k == 0:
             continue
@@ -244,7 +245,8 @@ def optimize_model(
 
     min_scale = max(1, int(config.min_scale))
     overshoot_limit = max(1, int(config.patience))
-    max_winners = max(1, min(BATCH_K, int(config.max_winners)))
+    active_k = max(1, min(BATCH_K, int(config.active_k)))
+    max_winners = max(1, min(active_k, int(config.max_winners)))
     body_prob_pct = max(0, min(100, int(config.body_prob_pct)))
 
     raw_modes = config.mode_schedule if config.mode_schedule else (MODE_COARSE_SPARSE,)
@@ -350,7 +352,7 @@ def optimize_model(
         best_probe_loss = -1
         scale_i32 = np.int32(int(s))
 
-        for k in range(BATCH_K):
+        for k in range(active_k):
             key_k, base_noise_k = _generate_single_matrix_delta(
                 base_params, matrix_names, sub_seeds[k], mode
             )
