@@ -33,6 +33,58 @@ BATCH_K: int = 8
 _VALID_GROUPS = (GROUP_BODY, GROUP_HEAD)
 _VALID_MODES = (MODE_COARSE_SPARSE, MODE_MEDIUM_SPARSE, MODE_ULTRA_SPARSE)
 
+_WEIGHT_SPECS: dict[int, tuple[np.dtype, int, int]] = {
+    8: (np.dtype(np.int8), 7, (1 << 7) - 1),
+    16: (np.dtype(np.int16), 15, (1 << 15) - 1),
+    32: (np.dtype(np.int32), 23, (1 << 23) - 1),
+    64: (np.dtype(np.int64), 40, (1 << 40) - 1),
+}
+
+
+def weight_precision_spec(weight_bits: int) -> tuple[np.dtype, int, int]:
+    """Return `(dtype, weight_q_bits, clip_max)` for `weight_bits` in {8, 16, 32, 64}."""
+    spec = _WEIGHT_SPECS.get(int(weight_bits))
+    if spec is None:
+        raise ValueError(
+            f"Unsupported weight_bits={weight_bits}; expected one of {sorted(_WEIGHT_SPECS)}"
+        )
+    return spec
+
+
+def decode_scale_step(scale_code: int, weight_bits: int = 8) -> int:
+    """Decode 1-byte `scale_code` (1..255) to exact integer perturbation step magnitude."""
+    c = int(scale_code)
+    if not (1 <= c <= 255):
+        raise ValueError(f"scale_code must be in [1, 255], got {scale_code}")
+    if int(weight_bits) == 8:
+        return c
+    if c <= 4:
+        return c
+    rem = c - 4
+    shift = rem >> 2
+    mant = (rem & 3) + 4
+    return mant << shift
+
+
+def encode_scale_step(step: int, weight_bits: int = 8) -> int:
+    """Encode integer step magnitude to 1-byte `scale_code` in [1, 255]."""
+    s = int(step)
+    if s < 1:
+        return 1
+    if int(weight_bits) == 8:
+        return 255 if s > 255 else s
+    if s <= 4:
+        return s
+    bl = s.bit_length()
+    shift = bl - 3
+    mant = s >> shift
+    code = 4 + (shift << 2) + (mant - 4)
+    if code < 1:
+        return 1
+    if code > 255:
+        return 255
+    return code
+
 
 @dataclass(frozen=True)
 class BatchStepRecord:
@@ -219,30 +271,59 @@ def apply_batch_step(model, record: BatchStepRecord) -> None:
 
     sub_seeds = derive_sub_seeds(record.master_seed)
     matrix_names = _group_matrix_names(model, record.group)
-    scale_i32 = np.int32(int(record.scale))
+    model_cfg = getattr(model, "config", None)
+    weight_bits = int(getattr(model_cfg, "weight_bits", 8)) if model_cfg is not None else 8
+    w_dtype, _, clip_max = weight_precision_spec(weight_bits)
+    step_mag = decode_scale_step(record.scale, weight_bits)
 
-    accum: dict[str, np.ndarray] = {}
-    for k in range(BATCH_K):
-        sign_k = signs[k]
-        if sign_k == 0:
-            continue
-        key, base_noise = _generate_single_matrix_delta(
-            model.params,
-            matrix_names,
-            sub_seeds[k],
-            record.mode,
-        )
-        if base_noise.size == 0:
-            continue
-        contrib = (np.int32(sign_k) * scale_i32) * base_noise
-        if key in accum:
-            accum[key] = accum[key] + contrib
-        else:
-            accum[key] = contrib
+    if weight_bits == 8:
+        scale_i32 = np.int32(step_mag)
+        accum: dict[str, np.ndarray] = {}
+        for k in range(BATCH_K):
+            sign_k = signs[k]
+            if sign_k == 0:
+                continue
+            key, base_noise = _generate_single_matrix_delta(
+                model.params,
+                matrix_names,
+                sub_seeds[k],
+                record.mode,
+            )
+            if base_noise.size == 0:
+                continue
+            contrib = (np.int32(sign_k) * scale_i32) * base_noise
+            if key in accum:
+                accum[key] = accum[key] + contrib
+            else:
+                accum[key] = contrib
 
-    for key, delta in accum.items():
-        w = model.params[key].astype(np.int32)
-        model.params[key] = np.clip(w + delta, -127, 127).astype(np.int8)
+        for key, delta in accum.items():
+            w = model.params[key].astype(np.int32)
+            model.params[key] = np.clip(w + delta, -clip_max, clip_max).astype(w_dtype)
+    else:
+        scale_i64 = np.int64(step_mag)
+        accum_i64: dict[str, np.ndarray] = {}
+        for k in range(BATCH_K):
+            sign_k = signs[k]
+            if sign_k == 0:
+                continue
+            key, base_noise = _generate_single_matrix_delta(
+                model.params,
+                matrix_names,
+                sub_seeds[k],
+                record.mode,
+            )
+            if base_noise.size == 0:
+                continue
+            contrib = (np.int64(sign_k) * scale_i64) * base_noise.astype(np.int64)
+            if key in accum_i64:
+                accum_i64[key] = accum_i64[key] + contrib
+            else:
+                accum_i64[key] = contrib
+
+        for key, delta in accum_i64.items():
+            w = model.params[key].astype(np.int64)
+            model.params[key] = np.clip(w + delta, -clip_max, clip_max).astype(w_dtype)
 
 
 apply_perturbation = apply_batch_step

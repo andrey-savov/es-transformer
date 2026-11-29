@@ -266,6 +266,114 @@ class TestSASPModel(unittest.TestCase):
                     sub.value, float, "Float literal found in model.py"
                 )
 
+    def test_wv_wo_and_biases_invariants_and_roundtrip(self) -> None:
+        """Verify causal invariance 1..64, KV-cache, EvalCache, and lossless roundtrip with W_V+W_O+biases."""
+        from sas_compressor.codec import compress, decompress
+        from sas_compressor.optimizer import OptimizerConfig
+
+        # 1. Causal prefix invariance 1..64
+        cfg64 = SASPConfig(context_len=64, use_wv_wo=True, use_biases=True)
+        m64 = SASPModel(cfg64)
+        # Set non-zero biases to stress bias paths in causal invariance
+        rng = np.random.Generator(np.random.PCG64(31415))
+        for k in m64.params:
+            if "_b_" in k or k == "b_lm_head":
+                m64.params[k] = rng.integers(-12, 13, size=m64.params[k].shape, dtype=np.int8)
+        tokens = rng.integers(0, 256, size=64, dtype=np.int64)
+        full_logits = m64.forward_logits(tokens)
+        for k in range(1, 65):
+            np.testing.assert_array_equal(m64.forward_logits(tokens[:k]), full_logits[:k])
+
+        # 2. KV-cache vs block-batch bit-exactness
+        cfg = SASPConfig(d_model=48, n_heads=3, d_ff=96, n_layers=2, use_wv_wo=True, use_biases=True)
+        m = SASPModel(cfg)
+        for k in m.params:
+            if "_b_" in k or k == "b_lm_head":
+                m.params[k] = rng.integers(-12, 13, size=m.params[k].shape, dtype=np.int8)
+        sample = (b"ABCD1234-wv-wo-bias-test-" * 16)[:256]
+        m.set_unigram_prior(compute_unigram_prior(sample))
+        blocks = np.frombuffer(sample[:64], dtype=np.uint8).astype(np.int64).reshape(2, 32)
+        block_probs = m.predict_block_probs_batch(blocks)
+        kv = m.init_kv_cache(2)
+        for pos in range(32):
+            prev = None if pos == 0 else blocks[:, pos - 1]
+            step_p = m.step_probs_batch(prev, pos, kv)
+            np.testing.assert_array_equal(step_p, block_probs[:, pos, :])
+
+        # 3. EvalCache bit-exactness across EVERY single parameter key (including W_V, W_O, biases)
+        cache = m.build_eval_cache(sample)
+        base_loss, _ = m.evaluate_sequence_loss(sample)
+        self.assertEqual(cache.base_loss, base_loss)
+        for key in list(m.params.keys()):
+            m2 = m.clone()
+            delta = rng.integers(-5, 6, size=m2.params[key].shape, dtype=np.int32)
+            m2.params[key] = np.clip(m2.params[key].astype(np.int32) + delta, -127, 127).astype(np.int8)
+            cached_loss = m2.evaluate_loss_from_cache(cache, {key})
+            exact_loss, _ = m2.evaluate_sequence_loss(sample)
+            self.assertEqual(cached_loss, exact_loss, f"EvalCache mismatch on {key}")
+            # Also verify incremental update_eval_cache on a copy
+            c_copy = m.build_eval_cache(sample)
+            m2.update_eval_cache(c_copy, {key})
+            self.assertEqual(c_copy.base_loss, exact_loss, f"update_eval_cache mismatch on {key}")
+
+        # 4. Full lossless compress/decompress round-trip with ES optimization
+        blob = compress(
+            sample,
+            model_config=SASPConfig(use_wv_wo=True, use_biases=True),
+            opt_config=OptimizerConfig(max_steps=10, eval_max_bytes=128),
+        )
+        self.assertEqual(decompress(blob), sample)
+
+    def test_multi_precision_and_act_q_bits_invariants_and_roundtrip(self) -> None:
+        """Verify weight_bits in (16, 32, 64) and act_q_bits in (8, 10, 12): causal, KV-cache, EvalCache, roundtrip."""
+        from sas_compressor.codec import compress, decompress
+        from sas_compressor.optimizer import OptimizerConfig
+
+        sample = (b"ABCD1234-precision-test-pattern-" * 8)[:256]
+        rng = np.random.Generator(np.random.PCG64(27182))
+        tokens = rng.integers(0, 256, size=32, dtype=np.int64)
+        blocks = np.frombuffer(sample[:64], dtype=np.uint8).astype(np.int64).reshape(2, 32)
+
+        for wb, aqb in ((16, 8), (16, 10), (16, 12), (32, 10), (64, 12)):
+            cfg = SASPConfig(
+                d_model=32,
+                n_heads=2,
+                d_ff=64,
+                n_layers=2,
+                use_wv_wo=True,
+                use_biases=True,
+                weight_bits=wb,
+                act_q_bits=aqb,
+            )
+            m = SASPModel(cfg)
+            m.set_unigram_prior(compute_unigram_prior(sample))
+
+            # Causal prefix invariance
+            full_logits = m.forward_logits(tokens)
+            for k in (1, 8, 16, 32):
+                np.testing.assert_array_equal(m.forward_logits(tokens[:k]), full_logits[:k])
+
+            # KV-cache vs block-batch bit-exactness
+            block_probs = m.predict_block_probs_batch(blocks)
+            kv = m.init_kv_cache(2)
+            for pos in range(32):
+                prev = None if pos == 0 else blocks[:, pos - 1]
+                step_p = m.step_probs_batch(prev, pos, kv)
+                np.testing.assert_array_equal(step_p, block_probs[:, pos, :])
+
+            # EvalCache bit-exactness
+            cache = m.build_eval_cache(sample)
+            base_loss, _ = m.evaluate_sequence_loss(sample)
+            self.assertEqual(cache.base_loss, base_loss)
+
+            # Full lossless compress/decompress round-trip with ES steps
+            blob = compress(
+                sample,
+                model_config=cfg,
+                opt_config=OptimizerConfig(max_steps=8, eval_max_bytes=128),
+            )
+            self.assertEqual(decompress(blob), sample)
+
 
 if __name__ == "__main__":
     unittest.main()

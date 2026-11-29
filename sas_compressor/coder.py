@@ -18,6 +18,13 @@ TOTAL_FREQ: int = 1 << PROB_BITS  # 16384
 MAGIC: bytes = b"SASP"
 VERSION: int = 5
 _UNIGRAM_PRIOR_LEN: int = 256
+_FLAG_HAS_PRIOR: int = 0x01
+_FLAG_USE_WV_WO: int = 0x10
+_FLAG_USE_BIASES: int = 0x20
+_FLAG_EXT_PREC: int = 0x40
+_VALID_FLAGS_MASK: int = (
+    _FLAG_HAS_PRIOR | _FLAG_USE_WV_WO | _FLAG_USE_BIASES | _FLAG_EXT_PREC
+)
 
 # 32-bit range with byte renormalization and carry propagation (LZMA/Schindler style).
 # Invariant before every symbol: rng >= _TOP (2^24), so r = rng >> 14 >= 1024 >= 1.
@@ -45,6 +52,20 @@ def _get_field(obj: Any, name: str) -> int:
     if isinstance(obj, dict):
         return int(obj[name])
     return int(getattr(obj, name))
+
+
+def _get_int_field(obj: Any, name: str, default: int) -> int:
+    """Extract an optional integer field from a dict or object."""
+    if isinstance(obj, dict):
+        return int(obj.get(name, default))
+    return int(getattr(obj, name, default))
+
+
+def _get_bool_field(obj: Any, name: str) -> bool:
+    """Extract an optional boolean field (default False) from a dict or object."""
+    if isinstance(obj, dict):
+        return bool(obj.get(name, False))
+    return bool(getattr(obj, name, False))
 
 
 class RangeEncoder:
@@ -377,10 +398,25 @@ def pack_bitstream(
         )
     )
 
-    if prior_bytes is None:
-        out.append(0)
-    else:
-        out.append(1)
+    weight_bits = _get_int_field(model_config, "weight_bits", 8)
+    act_q_bits = _get_int_field(model_config, "act_q_bits", 8)
+    has_ext_prec = (weight_bits != 8) or (act_q_bits != 8)
+
+    flags = 0
+    if prior_bytes is not None:
+        flags |= _FLAG_HAS_PRIOR
+    if _get_bool_field(model_config, "use_wv_wo"):
+        flags |= _FLAG_USE_WV_WO
+    if _get_bool_field(model_config, "use_biases"):
+        flags |= _FLAG_USE_BIASES
+    if has_ext_prec:
+        flags |= _FLAG_EXT_PREC
+
+    out.append(flags)
+    if has_ext_prec:
+        out.append(weight_bits & 0xFF)
+        out.append(act_q_bits & 0xFF)
+    if prior_bytes is not None:
         out.extend(prior_bytes)
 
     for step in steps:
@@ -437,21 +473,36 @@ def unpack_bitstream(
         raise ValueError(f"Unsupported bitstream version: expected {VERSION}, got {version}.")
 
     offset = _HEADER_STRUCT.size
-    prior_flag = buf[offset]
+    flags = buf[offset]
     offset += 1
 
+    if (flags & ~_VALID_FLAGS_MASK) != 0:
+        raise ValueError(f"Invalid unigram prior flag: {flags}.")
+
+    has_prior = (flags & _FLAG_HAS_PRIOR) != 0
+    use_wv_wo = (flags & _FLAG_USE_WV_WO) != 0
+    use_biases = (flags & _FLAG_USE_BIASES) != 0
+    has_ext_prec = (flags & _FLAG_EXT_PREC) != 0
+
+    weight_bits = 8
+    act_q_bits = 8
+    if has_ext_prec:
+        if len(buf) < offset + 2 + _PAYLOAD_LEN_STRUCT.size:
+            raise ValueError("Bitstream is truncated in precision metadata.")
+        weight_bits = buf[offset]
+        act_q_bits = buf[offset + 1]
+        offset += 2
+
     unigram_prior: np.ndarray | None
-    if prior_flag == 0:
+    if not has_prior:
         unigram_prior = None
-    elif prior_flag == 1:
+    else:
         if len(buf) < offset + _UNIGRAM_PRIOR_LEN + _PAYLOAD_LEN_STRUCT.size:
             raise ValueError("Bitstream is truncated in unigram prior.")
         unigram_prior = np.frombuffer(
             buf, dtype=np.uint8, count=_UNIGRAM_PRIOR_LEN, offset=offset
         ).copy()
         offset += _UNIGRAM_PRIOR_LEN
-    else:
-        raise ValueError(f"Invalid unigram prior flag: {prior_flag}.")
 
     steps_bytes = num_steps * _STEP_STRUCT.size
     if len(buf) < offset + steps_bytes + _PAYLOAD_LEN_STRUCT.size:
@@ -481,7 +532,7 @@ def unpack_bitstream(
         )
 
     payload = buf[offset : offset + payload_len]
-    config_dict: dict[str, int] = {
+    config_dict: dict[str, Any] = {
         "vocab_size": vocab_size,
         "d_model": d_model,
         "n_heads": n_heads,
@@ -490,4 +541,11 @@ def unpack_bitstream(
         "context_len": context_len,
         "init_seed": init_seed,
     }
+    if use_wv_wo:
+        config_dict["use_wv_wo"] = True
+    if use_biases:
+        config_dict["use_biases"] = True
+    if has_ext_prec:
+        config_dict["weight_bits"] = weight_bits
+        config_dict["act_q_bits"] = act_q_bits
     return original_len, config_dict, step_dicts, payload, unigram_prior
