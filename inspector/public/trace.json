@@ -1,0 +1,1219 @@
+{
+  "run_tag": "nov28-run1",
+  "updated_at": "2026-11-29T02:03:53Z",
+  "current_stage": 3,
+  "no_improve_streak": 0,
+  "best_exp_id": "exp-0021",
+  "best_commit": "9f68191",
+  "best_bpb": 3.215161,
+  "stages": [
+    {
+      "stage": 1,
+      "name": "Fast Screen",
+      "input_bytes": 32768,
+      "budget_s": 10
+    },
+    {
+      "stage": 2,
+      "name": "Mid Validation",
+      "input_bytes": 262144,
+      "budget_s": 25
+    },
+    {
+      "stage": 3,
+      "name": "Full Scale",
+      "input_bytes": 1048576,
+      "budget_s": 60
+    }
+  ],
+  "experiments": [
+    {
+      "exp_id": "exp-0000",
+      "parent_exp_id": null,
+      "stage": 1,
+      "status": "baseline",
+      "commit": "b8aed41",
+      "timestamp": "2026-11-28T21:47:28Z",
+      "title": "v5 Baseline (Stage 1: 32 KiB / 10s)",
+      "hypothesis": "Establish Stage 1 fixed-budget baseline on unmodified v5 SAS-P compressor.",
+      "change_summary": "Initial v5 baseline with time_budget_s=8.0s per dataset.",
+      "mean_bpb": 4.900574,
+      "delta_bpb": 0.0,
+      "total_wall_s": 35.244,
+      "pytest_passed": true,
+      "datasets": {
+        "repetitive": {
+          "raw_bytes": 32768,
+          "compressed_bytes": 16336,
+          "total_mdl_bpb": 3.988281,
+          "unigram_bpb": 3.965332,
+          "accepted_steps": 21,
+          "total_steps": 22,
+          "wall_s": 8.766
+        },
+        "json_records": {
+          "raw_bytes": 32768,
+          "compressed_bytes": 18035,
+          "total_mdl_bpb": 4.403076,
+          "unigram_bpb": 4.453613,
+          "accepted_steps": 19,
+          "total_steps": 23,
+          "wall_s": 8.669
+        },
+        "english_text": {
+          "raw_bytes": 32768,
+          "compressed_bytes": 18095,
+          "total_mdl_bpb": 4.417725,
+          "unigram_bpb": 4.408936,
+          "accepted_steps": 0,
+          "total_steps": 24,
+          "wall_s": 8.94
+        },
+        "mixed_binary": {
+          "raw_bytes": 32768,
+          "compressed_bytes": 27825,
+          "total_mdl_bpb": 6.793213,
+          "unigram_bpb": 6.805908,
+          "accepted_steps": 20,
+          "total_steps": 23,
+          "wall_s": 8.869
+        }
+      },
+      "notes": "Only ~23 ES steps fit in 8s; english_text had 0 accepted steps after MDL pruning."
+    },
+    {
+      "exp_id": "exp-0001",
+      "parent_exp_id": "exp-0000",
+      "stage": 1,
+      "status": "keep",
+      "commit": "1c50019",
+      "timestamp": "2026-11-28T21:55:44Z",
+      "title": "Layer & sub-block EvalCache + sub-seed reuse",
+      "hypothesis": "Exact bit-identical layer and sub-block activation caching plus deriving sub_seeds/deltas once per k cuts forward-pass cost and fits more ES steps in 8.0s.",
+      "change_summary": "Added EvalCache, build_eval_cache, evaluate_loss_from_cache, update_eval_cache, _CAUSAL_ATTN_CACHE in model.py and wired incremental cache + sub-seed reuse in optimizer.py.",
+      "mean_bpb": 4.860169,
+      "delta_bpb": -0.040405,
+      "total_wall_s": 36.513,
+      "pytest_passed": true,
+      "datasets": {
+        "repetitive": {
+          "raw_bytes": 32768,
+          "compressed_bytes": 16085,
+          "total_mdl_bpb": 3.927002,
+          "unigram_bpb": 3.965332,
+          "accepted_steps": 25,
+          "total_steps": 26,
+          "wall_s": 9.261
+        },
+        "json_records": {
+          "raw_bytes": 32768,
+          "compressed_bytes": 17948,
+          "total_mdl_bpb": 4.381836,
+          "unigram_bpb": 4.453613,
+          "accepted_steps": 25,
+          "total_steps": 27,
+          "wall_s": 9.19
+        },
+        "english_text": {
+          "raw_bytes": 32768,
+          "compressed_bytes": 18095,
+          "total_mdl_bpb": 4.417725,
+          "unigram_bpb": 4.408936,
+          "accepted_steps": 0,
+          "total_steps": 29,
+          "wall_s": 8.945
+        },
+        "mixed_binary": {
+          "raw_bytes": 32768,
+          "compressed_bytes": 27501,
+          "total_mdl_bpb": 6.714111,
+          "unigram_bpb": 6.805908,
+          "accepted_steps": 24,
+          "total_steps": 27,
+          "wall_s": 9.117
+        }
+      },
+      "notes": "Wave 1 (exp-speed). 100% bit-exact, +20-25% more ES steps in 8s."
+    },
+    {
+      "exp_id": "exp-0002",
+      "parent_exp_id": "exp-0000",
+      "stage": 1,
+      "status": "keep",
+      "commit": "50297e3",
+      "timestamp": "2026-11-28T21:55:44Z",
+      "title": "Stronger MLP residual (beta_ff=128) + cleaner lm_head init (bound=1)",
+      "hypothesis": "Reducing lm_head init noise (4->1) and increasing _BETA_FF (32->128) gives cleaner step-0 logits over unigram prior and stronger MLP expressivity per ES step.",
+      "change_summary": "In model.py: _BETA_FF=128 (was 32) and lm_head init bound=1 (was 4).",
+      "mean_bpb": 4.866089,
+      "delta_bpb": -0.034485,
+      "total_wall_s": 35.629,
+      "pytest_passed": true,
+      "datasets": {
+        "repetitive": {
+          "raw_bytes": 32768,
+          "compressed_bytes": 15746,
+          "total_mdl_bpb": 3.844238,
+          "unigram_bpb": 3.965332,
+          "accepted_steps": 18,
+          "total_steps": 21,
+          "wall_s": 9.043
+        },
+        "json_records": {
+          "raw_bytes": 32768,
+          "compressed_bytes": 18049,
+          "total_mdl_bpb": 4.406494,
+          "unigram_bpb": 4.453613,
+          "accepted_steps": 19,
+          "total_steps": 23,
+          "wall_s": 8.756
+        },
+        "english_text": {
+          "raw_bytes": 32768,
+          "compressed_bytes": 18103,
+          "total_mdl_bpb": 4.419678,
+          "unigram_bpb": 4.408936,
+          "accepted_steps": 13,
+          "total_steps": 23,
+          "wall_s": 8.871
+        },
+        "mixed_binary": {
+          "raw_bytes": 32768,
+          "compressed_bytes": 27828,
+          "total_mdl_bpb": 6.793945,
+          "unigram_bpb": 6.805908,
+          "accepted_steps": 18,
+          "total_steps": 24,
+          "wall_s": 8.959
+        }
+      },
+      "notes": "Wave 1 (exp-arch). Beat exp-0000 by -0.0345 bpb; orthogonal to exp-speed and exp-algo."
+    },
+    {
+      "exp_id": "exp-0003",
+      "parent_exp_id": "exp-0000",
+      "stage": 1,
+      "status": "keep",
+      "commit": "f9373c4",
+      "timestamp": "2026-11-28T21:55:44Z",
+      "title": "Reduce ES eval_max_bytes proxy from 1024 to 256",
+      "hypothesis": "Reducing eval_max_bytes from 1024 to 256 makes each ES step ~4x faster, fitting ~85-100 sequential updates in 8.0s.",
+      "change_summary": "In optimizer.py: OptimizerConfig.eval_max_bytes default changed 1024 -> 256.",
+      "mean_bpb": 4.675781,
+      "delta_bpb": -0.224793,
+      "total_wall_s": 34.986,
+      "pytest_passed": true,
+      "datasets": {
+        "repetitive": {
+          "raw_bytes": 32768,
+          "compressed_bytes": 12529,
+          "total_mdl_bpb": 3.058838,
+          "unigram_bpb": 3.965332,
+          "accepted_steps": 73,
+          "total_steps": 85,
+          "wall_s": 8.826
+        },
+        "json_records": {
+          "raw_bytes": 32768,
+          "compressed_bytes": 17515,
+          "total_mdl_bpb": 4.276123,
+          "unigram_bpb": 4.453613,
+          "accepted_steps": 84,
+          "total_steps": 98,
+          "wall_s": 8.729
+        },
+        "english_text": {
+          "raw_bytes": 32768,
+          "compressed_bytes": 18880,
+          "total_mdl_bpb": 4.609375,
+          "unigram_bpb": 4.408936,
+          "accepted_steps": 88,
+          "total_steps": 99,
+          "wall_s": 8.708
+        },
+        "mixed_binary": {
+          "raw_bytes": 32768,
+          "compressed_bytes": 27684,
+          "total_mdl_bpb": 6.758789,
+          "unigram_bpb": 6.805908,
+          "accepted_steps": 74,
+          "total_steps": 95,
+          "wall_s": 8.723
+        }
+      },
+      "notes": "Wave 1 (exp-algo). Huge -0.2248 bpb drop! Note english_text overfit slightly on 256B proxy."
+    },
+    {
+      "exp_id": "exp-0004",
+      "parent_exp_id": "exp-0003",
+      "stage": 1,
+      "status": "keep",
+      "commit": "1ca09cf",
+      "timestamp": "2026-11-28T21:57:17Z",
+      "title": "Combined Wave 1 stack (EvalCache + beta_ff=128/lm_head=1 + eval_max_bytes=256)",
+      "hypothesis": "Combining all 3 orthogonal Wave 1 winners (activation caching + stronger MLP/clean head init + 256B eval proxy) compounds their gains on Stage 1.",
+      "change_summary": "Cherry-picked 1c50019 + 50297e3 + f9373c4 onto nov28-run1 (commit 1ca09cf).",
+      "mean_bpb": 4.545166,
+      "delta_bpb": -0.130615,
+      "total_wall_s": 37.535,
+      "pytest_passed": true,
+      "datasets": {
+        "repetitive": {
+          "raw_bytes": 32768,
+          "compressed_bytes": 11915,
+          "total_mdl_bpb": 2.908936,
+          "unigram_bpb": 3.965332,
+          "accepted_steps": 77,
+          "total_steps": 91,
+          "wall_s": 9.226
+        },
+        "json_records": {
+          "raw_bytes": 32768,
+          "compressed_bytes": 16681,
+          "total_mdl_bpb": 4.07251,
+          "unigram_bpb": 4.453613,
+          "accepted_steps": 52,
+          "total_steps": 60,
+          "wall_s": 9.425
+        },
+        "english_text": {
+          "raw_bytes": 32768,
+          "compressed_bytes": 18374,
+          "total_mdl_bpb": 4.48584,
+          "unigram_bpb": 4.408936,
+          "accepted_steps": 57,
+          "total_steps": 64,
+          "wall_s": 9.429
+        },
+        "mixed_binary": {
+          "raw_bytes": 32768,
+          "compressed_bytes": 27498,
+          "total_mdl_bpb": 6.713379,
+          "unigram_bpb": 6.805908,
+          "accepted_steps": 61,
+          "total_steps": 65,
+          "wall_s": 9.455
+        }
+      },
+      "notes": "Stage 1 total drop: -0.3554 bpb (4.9006 -> 4.5452). Triggers graduation to Stage 2 (256 KiB / 25s)!"
+    },
+    {
+      "exp_id": "exp-0005",
+      "parent_exp_id": "exp-0004",
+      "stage": 2,
+      "status": "baseline",
+      "commit": "1ca09cf",
+      "timestamp": "2026-11-28T22:00:29Z",
+      "title": "Stage 2 Baseline (256 KiB / 25s) on Wave 1 winner",
+      "hypothesis": "Establish Stage 2 fixed-budget baseline on graduated commit 1ca09cf.",
+      "change_summary": "Stage 2 baseline (no code change from exp-0004).",
+      "mean_bpb": 4.191498,
+      "delta_bpb": 0.0,
+      "total_wall_s": 123.038,
+      "pytest_passed": true,
+      "datasets": {
+        "repetitive": {
+          "raw_bytes": 262144,
+          "compressed_bytes": 66511,
+          "total_mdl_bpb": 2.029755,
+          "unigram_bpb": 3.909515,
+          "accepted_steps": 173,
+          "total_steps": 237,
+          "wall_s": 31.037
+        },
+        "json_records": {
+          "raw_bytes": 262144,
+          "compressed_bytes": 122305,
+          "total_mdl_bpb": 3.732452,
+          "unigram_bpb": 4.430817,
+          "accepted_steps": 133,
+          "total_steps": 170,
+          "wall_s": 31.107
+        },
+        "english_text": {
+          "raw_bytes": 262144,
+          "compressed_bytes": 138857,
+          "total_mdl_bpb": 4.237579,
+          "unigram_bpb": 4.353027,
+          "accepted_steps": 167,
+          "total_steps": 203,
+          "wall_s": 29.773
+        },
+        "mixed_binary": {
+          "raw_bytes": 262144,
+          "compressed_bytes": 221715,
+          "total_mdl_bpb": 6.766205,
+          "unigram_bpb": 6.759613,
+          "accepted_steps": 72,
+          "total_steps": 187,
+          "wall_s": 31.121
+        }
+      },
+      "notes": "Stage 2 baseline: 4.1915 bpb (-0.672 bpb below unigram!). repetitive=2.030, json=3.732, english=4.238, mixed_binary=6.766 (slight overfit vs 6.760 unigram)."
+    },
+    {
+      "exp_id": "exp-0006",
+      "parent_exp_id": "exp-0005",
+      "stage": 2,
+      "status": "keep",
+      "commit": "8310be6",
+      "timestamp": "2026-11-28T22:07:28Z",
+      "title": "Overflow-safe int32 einsum int_linear + batch block encoding",
+      "hypothesis": "Using overflow-safe int32 np.einsum in int_linear cuts matmul time ~2x (more ES steps in 20s) and using predict_block_probs_batch in codec.py speeds up encoding.",
+      "change_summary": "primitives.py: overflow-safe int32 np.einsum fast-path in int_linear with int64 fallback. codec.py: compress_with_stats uses predict_block_probs_batch.",
+      "mean_bpb": 4.139359,
+      "delta_bpb": -0.052139,
+      "total_wall_s": 107.323,
+      "pytest_passed": true,
+      "datasets": {
+        "repetitive": {
+          "raw_bytes": 262144,
+          "compressed_bytes": 64629,
+          "total_mdl_bpb": 1.972321,
+          "unigram_bpb": 3.909515,
+          "accepted_steps": 189,
+          "total_steps": 269,
+          "wall_s": 26.432
+        },
+        "json_records": {
+          "raw_bytes": 262144,
+          "compressed_bytes": 117273,
+          "total_mdl_bpb": 3.578888,
+          "unigram_bpb": 4.430817,
+          "accepted_steps": 210,
+          "total_steps": 277,
+          "wall_s": 28.447
+        },
+        "english_text": {
+          "raw_bytes": 262144,
+          "compressed_bytes": 138519,
+          "total_mdl_bpb": 4.227264,
+          "unigram_bpb": 4.353027,
+          "accepted_steps": 191,
+          "total_steps": 232,
+          "wall_s": 27.289
+        },
+        "mixed_binary": {
+          "raw_bytes": 262144,
+          "compressed_bytes": 222133,
+          "total_mdl_bpb": 6.778961,
+          "unigram_bpb": 6.759613,
+          "accepted_steps": 152,
+          "total_steps": 351,
+          "wall_s": 25.154
+        }
+      },
+      "notes": "Wave 2 (exp-speed). repetitive broke below 2.0 bpb (1.972), wall time -15.7s."
+    },
+    {
+      "exp_id": "exp-0007",
+      "parent_exp_id": "exp-0005",
+      "stage": 2,
+      "status": "keep",
+      "commit": "5db1152",
+      "timestamp": "2026-11-28T22:07:28Z",
+      "title": "Held-out validation slice MDL prefix guard",
+      "hypothesis": "Scoring ~20 checkpoints along accepted_steps on a disjoint 1024B held-out val_data slice in pure integer arithmetic eliminates overfitting on mixed_binary and english_text.",
+      "change_summary": "optimizer.py: added val_max_bytes=1024, val_checkpoints=20, _select_val_data, and held-out validation MDL prefix selection.",
+      "mean_bpb": 4.163277,
+      "delta_bpb": -0.028221,
+      "total_wall_s": 113.443,
+      "pytest_passed": true,
+      "datasets": {
+        "repetitive": {
+          "raw_bytes": 262144,
+          "compressed_bytes": 68200,
+          "total_mdl_bpb": 2.081299,
+          "unigram_bpb": 3.909515,
+          "accepted_steps": 158,
+          "total_steps": 220,
+          "wall_s": 28.038
+        },
+        "json_records": {
+          "raw_bytes": 262144,
+          "compressed_bytes": 117649,
+          "total_mdl_bpb": 3.590363,
+          "unigram_bpb": 4.430817,
+          "accepted_steps": 208,
+          "total_steps": 274,
+          "wall_s": 27.605
+        },
+        "english_text": {
+          "raw_bytes": 262144,
+          "compressed_bytes": 138396,
+          "total_mdl_bpb": 4.223511,
+          "unigram_bpb": 4.353027,
+          "accepted_steps": 190,
+          "total_steps": 275,
+          "wall_s": 29.377
+        },
+        "mixed_binary": {
+          "raw_bytes": 262144,
+          "compressed_bytes": 221444,
+          "total_mdl_bpb": 6.757935,
+          "unigram_bpb": 6.759613,
+          "accepted_steps": 12,
+          "total_steps": 262,
+          "wall_s": 28.423
+        }
+      },
+      "notes": "Wave 2 (exp-arch). Eliminated mixed_binary overfitting vs unigram."
+    },
+    {
+      "exp_id": "exp-0008",
+      "parent_exp_id": "exp-0005",
+      "stage": 2,
+      "status": "keep",
+      "commit": "24ba32e",
+      "timestamp": "2026-11-28T22:07:28Z",
+      "title": "Reduce ES probes per step (active_k=4)",
+      "hypothesis": "Probing active_k=4 antithetic lanes instead of 8 cuts forward passes per step in half, fitting ~2x more sequential ES updates in 20.0s.",
+      "change_summary": "optimizer.py: added active_k: int = 4 to OptimizerConfig (100% bitstream-compatible with BATCH_K=8 sign_mask).",
+      "mean_bpb": 4.001168,
+      "delta_bpb": -0.19033,
+      "total_wall_s": 109.417,
+      "pytest_passed": true,
+      "datasets": {
+        "repetitive": {
+          "raw_bytes": 262144,
+          "compressed_bytes": 70213,
+          "total_mdl_bpb": 2.142731,
+          "unigram_bpb": 3.909515,
+          "accepted_steps": 267,
+          "total_steps": 389,
+          "wall_s": 27.591
+        },
+        "json_records": {
+          "raw_bytes": 262144,
+          "compressed_bytes": 115346,
+          "total_mdl_bpb": 3.520081,
+          "unigram_bpb": 4.430817,
+          "accepted_steps": 320,
+          "total_steps": 448,
+          "wall_s": 27.101
+        },
+        "english_text": {
+          "raw_bytes": 262144,
+          "compressed_bytes": 136804,
+          "total_mdl_bpb": 4.174927,
+          "unigram_bpb": 4.353027,
+          "accepted_steps": 370,
+          "total_steps": 563,
+          "wall_s": 27.31
+        },
+        "mixed_binary": {
+          "raw_bytes": 262144,
+          "compressed_bytes": 202078,
+          "total_mdl_bpb": 6.166931,
+          "unigram_bpb": 6.759613,
+          "accepted_steps": 407,
+          "total_steps": 556,
+          "wall_s": 27.416
+        }
+      },
+      "notes": "Wave 2 (exp-algo). Huge -0.1903 bpb win! mixed_binary dropped to 6.167 bpb (-0.59 bpb below unigram!)."
+    },
+    {
+      "exp_id": "exp-0009",
+      "parent_exp_id": "exp-0008",
+      "stage": 2,
+      "status": "keep",
+      "commit": "e04f3a5",
+      "timestamp": "2026-11-28T22:10:02Z",
+      "title": "Combined Wave 2 stack (int32 einsum + active_k=4 + val MDL guard)",
+      "hypothesis": "Combining all 3 orthogonal Wave 2 winners compounds their gains and breaks below 4.0 bpb on Stage 2.",
+      "change_summary": "Cherry-picked 8310be6 + 24ba32e + 5db1152 onto nov28-run1 (commit e04f3a5).",
+      "mean_bpb": 3.965843,
+      "delta_bpb": -0.035325,
+      "total_wall_s": 113.955,
+      "pytest_passed": true,
+      "datasets": {
+        "repetitive": {
+          "raw_bytes": 262144,
+          "compressed_bytes": 64213,
+          "total_mdl_bpb": 1.959625,
+          "unigram_bpb": 3.909515,
+          "accepted_steps": 346,
+          "total_steps": 536,
+          "wall_s": 28.472
+        },
+        "json_records": {
+          "raw_bytes": 262144,
+          "compressed_bytes": 116472,
+          "total_mdl_bpb": 3.554443,
+          "unigram_bpb": 4.430817,
+          "accepted_steps": 301,
+          "total_steps": 419,
+          "wall_s": 28.815
+        },
+        "english_text": {
+          "raw_bytes": 262144,
+          "compressed_bytes": 137269,
+          "total_mdl_bpb": 4.189117,
+          "unigram_bpb": 4.353027,
+          "accepted_steps": 260,
+          "total_steps": 460,
+          "wall_s": 29.052
+        },
+        "mixed_binary": {
+          "raw_bytes": 262144,
+          "compressed_bytes": 201857,
+          "total_mdl_bpb": 6.160187,
+          "unigram_bpb": 6.759613,
+          "accepted_steps": 437,
+          "total_steps": 612,
+          "wall_s": 27.616
+        }
+      },
+      "notes": "Stage 2 total drop: -0.2257 bpb (4.1915 -> 3.9658). Triggers graduation to Stage 3 (1 MiB / 60s)!"
+    },
+    {
+      "exp_id": "exp-0010",
+      "parent_exp_id": "exp-0009",
+      "stage": 3,
+      "status": "baseline",
+      "commit": "e04f3a5",
+      "timestamp": "2026-11-28T22:16:05Z",
+      "title": "Stage 3 Baseline (1 MiB / 60s) on Wave 2 winner",
+      "hypothesis": "Establish Stage 3 (1 MiB / 60s) fixed-budget baseline on graduated commit e04f3a5.",
+      "change_summary": "Stage 3 baseline (no code change from exp-0009).",
+      "mean_bpb": 3.528707,
+      "delta_bpb": 0.0,
+      "total_wall_s": 309.318,
+      "pytest_passed": true,
+      "datasets": {
+        "repetitive": {
+          "raw_bytes": 1048576,
+          "compressed_bytes": 175822,
+          "total_mdl_bpb": 1.341415,
+          "unigram_bpb": 3.903557,
+          "accepted_steps": 714,
+          "total_steps": 1521,
+          "wall_s": 78.803
+        },
+        "json_records": {
+          "raw_bytes": 1048576,
+          "compressed_bytes": 407860,
+          "total_mdl_bpb": 3.111725,
+          "unigram_bpb": 4.442673,
+          "accepted_steps": 771,
+          "total_steps": 1483,
+          "wall_s": 76.646
+        },
+        "english_text": {
+          "raw_bytes": 1048576,
+          "compressed_bytes": 529660,
+          "total_mdl_bpb": 4.040985,
+          "unigram_bpb": 4.347038,
+          "accepted_steps": 548,
+          "total_steps": 1324,
+          "wall_s": 78.799
+        },
+        "mixed_binary": {
+          "raw_bytes": 1048576,
+          "compressed_bytes": 736717,
+          "total_mdl_bpb": 5.620705,
+          "unigram_bpb": 6.753174,
+          "accepted_steps": 735,
+          "total_steps": 1318,
+          "wall_s": 75.071
+        }
+      },
+      "notes": "Stage 3 (1 MiB) baseline: 3.5287 bpb (-1.333 bpb below unigram!). repetitive=1.341, json=3.112, english=4.041, mixed_binary=5.621."
+    },
+    {
+      "exp_id": "exp-0011",
+      "parent_exp_id": "exp-0010",
+      "stage": 3,
+      "status": "keep",
+      "commit": "f5c7134",
+      "timestamp": "2026-11-28T22:25:41Z",
+      "title": "Rotating mini-batch eval_windows=4 every 100 steps",
+      "hypothesis": "Rotating across 4 disjoint 256B strided windows every 100 steps exposes ES to 1024B of diverse data at 256B per-step speed, reducing overfitting.",
+      "change_summary": "optimizer.py: added eval_windows=4, window_rotate_steps=100, _select_eval_windows, and window rotation with disjoint val_data.",
+      "mean_bpb": 3.452742,
+      "delta_bpb": -0.075965,
+      "total_wall_s": 292.349,
+      "pytest_passed": true,
+      "datasets": {
+        "repetitive": {
+          "raw_bytes": 1048576,
+          "compressed_bytes": 176256,
+          "total_mdl_bpb": 1.344727,
+          "unigram_bpb": 3.903557,
+          "accepted_steps": 631,
+          "total_steps": 1087,
+          "wall_s": 74.305
+        },
+        "json_records": {
+          "raw_bytes": 1048576,
+          "compressed_bytes": 370915,
+          "total_mdl_bpb": 2.829857,
+          "unigram_bpb": 4.442673,
+          "accepted_steps": 909,
+          "total_steps": 1355,
+          "wall_s": 72.384
+        },
+        "english_text": {
+          "raw_bytes": 1048576,
+          "compressed_bytes": 527889,
+          "total_mdl_bpb": 4.027473,
+          "unigram_bpb": 4.347038,
+          "accepted_steps": 1081,
+          "total_steps": 2060,
+          "wall_s": 73.172
+        },
+        "mixed_binary": {
+          "raw_bytes": 1048576,
+          "compressed_bytes": 735171,
+          "total_mdl_bpb": 5.60891,
+          "unigram_bpb": 6.753174,
+          "accepted_steps": 1282,
+          "total_steps": 2234,
+          "wall_s": 72.488
+        }
+      },
+      "notes": "Wave 3 (exp-algo). json_records dropped -0.282 bpb; english_text accepted steps nearly doubled (548->1081)."
+    },
+    {
+      "exp_id": "exp-0012",
+      "parent_exp_id": "exp-0010",
+      "stage": 3,
+      "status": "keep",
+      "commit": "95ef760",
+      "timestamp": "2026-11-28T22:25:41Z",
+      "title": "Bit-exact fused softmax_nll_bits + L3-friendly super_batch_blocks=64",
+      "hypothesis": "Fusing softmax+NLL (skipping full-row division/deficit on non-argmax rows) fits +60% more ES steps in 48s, and _SUPER_BATCH_BLOCKS=64 cuts 1 MiB encoding time.",
+      "change_summary": "primitives.py: bit-exact zero-float softmax_nll_bits + _ROW_INDEX_CACHE. model.py: _head_loss_from_h_final uses softmax_nll_bits. codec.py: _SUPER_BATCH_BLOCKS=64.",
+      "mean_bpb": 3.441744,
+      "delta_bpb": -0.086963,
+      "total_wall_s": 281.264,
+      "pytest_passed": true,
+      "datasets": {
+        "repetitive": {
+          "raw_bytes": 1048576,
+          "compressed_bytes": 160858,
+          "total_mdl_bpb": 1.227249,
+          "unigram_bpb": 3.903557,
+          "accepted_steps": 903,
+          "total_steps": 2209,
+          "wall_s": 69.763
+        },
+        "json_records": {
+          "raw_bytes": 1048576,
+          "compressed_bytes": 390461,
+          "total_mdl_bpb": 2.978981,
+          "unigram_bpb": 4.442673,
+          "accepted_steps": 1072,
+          "total_steps": 2378,
+          "wall_s": 68.5
+        },
+        "english_text": {
+          "raw_bytes": 1048576,
+          "compressed_bytes": 529984,
+          "total_mdl_bpb": 4.043457,
+          "unigram_bpb": 4.347038,
+          "accepted_steps": 592,
+          "total_steps": 2592,
+          "wall_s": 65.993
+        },
+        "mixed_binary": {
+          "raw_bytes": 1048576,
+          "compressed_bytes": 723162,
+          "total_mdl_bpb": 5.517288,
+          "unigram_bpb": 6.753174,
+          "accepted_steps": 1183,
+          "total_steps": 2564,
+          "wall_s": 77.008
+        }
+      },
+      "notes": "Wave 3 (exp-speed). Jumped from ~1400 to ~2400 ES steps in 48s and saved 28s total wall time!"
+    },
+    {
+      "exp_id": "exp-0013",
+      "parent_exp_id": "exp-0010",
+      "stage": 3,
+      "status": "keep",
+      "commit": "60d8f2b",
+      "timestamp": "2026-11-28T22:25:41Z",
+      "title": "Rebalance body_prob_pct=50 and head_max_scale=32",
+      "hypothesis": "Giving head (wte+lm_head, ~50% of all params) 50% step budget and max_scale=32 boosts capacity adaptation and leverages 4x faster EvalCache lm_head probes.",
+      "change_summary": "optimizer.py: body_prob_pct=50 (was 80), head_max_scale=32 (was 16).",
+      "mean_bpb": 3.235024,
+      "delta_bpb": -0.293683,
+      "total_wall_s": 309.797,
+      "pytest_passed": true,
+      "datasets": {
+        "repetitive": {
+          "raw_bytes": 1048576,
+          "compressed_bytes": 142349,
+          "total_mdl_bpb": 1.086037,
+          "unigram_bpb": 3.903557,
+          "accepted_steps": 608,
+          "total_steps": 1226,
+          "wall_s": 82.138
+        },
+        "json_records": {
+          "raw_bytes": 1048576,
+          "compressed_bytes": 337868,
+          "total_mdl_bpb": 2.577728,
+          "unigram_bpb": 4.442673,
+          "accepted_steps": 804,
+          "total_steps": 1633,
+          "wall_s": 81.817
+        },
+        "english_text": {
+          "raw_bytes": 1048576,
+          "compressed_bytes": 505921,
+          "total_mdl_bpb": 3.859871,
+          "unigram_bpb": 4.347038,
+          "accepted_steps": 523,
+          "total_steps": 2354,
+          "wall_s": 73.183
+        },
+        "mixed_binary": {
+          "raw_bytes": 1048576,
+          "compressed_bytes": 709946,
+          "total_mdl_bpb": 5.416458,
+          "unigram_bpb": 6.753174,
+          "accepted_steps": 1173,
+          "total_steps": 2278,
+          "wall_s": 72.659
+        }
+      },
+      "notes": "Wave 3 (exp-arch). Massive -0.2937 bpb win across every single dataset!"
+    },
+    {
+      "exp_id": "exp-0014",
+      "parent_exp_id": "exp-0013",
+      "stage": 3,
+      "status": "discard",
+      "commit": "5fa5553",
+      "timestamp": "2026-11-28T22:32:32Z",
+      "title": "Combined Wave 3 stack (softmax_nll_bits + rotating windows + body_prob=50)",
+      "hypothesis": "Combining all 3 Wave 3 winners compounds their gains below 3.235 bpb on Stage 3.",
+      "change_summary": "Cherry-picked 95ef760 + f5c7134 + 60d8f2b onto nov28-run1 (5fa5553).",
+      "mean_bpb": 3.256981,
+      "delta_bpb": 0.021957,
+      "total_wall_s": 341.98,
+      "pytest_passed": true,
+      "datasets": {
+        "repetitive": {
+          "raw_bytes": 1048576,
+          "compressed_bytes": 136633,
+          "total_mdl_bpb": 1.042427,
+          "unigram_bpb": 3.903557,
+          "accepted_steps": 653,
+          "total_steps": 1269,
+          "wall_s": 84.54
+        },
+        "json_records": {
+          "raw_bytes": 1048576,
+          "compressed_bytes": 343060,
+          "total_mdl_bpb": 2.61734,
+          "unigram_bpb": 4.442673,
+          "accepted_steps": 673,
+          "total_steps": 1045,
+          "wall_s": 84.885
+        },
+        "english_text": {
+          "raw_bytes": 1048576,
+          "compressed_bytes": 502048,
+          "total_mdl_bpb": 3.830322,
+          "unigram_bpb": 4.347038,
+          "accepted_steps": 754,
+          "total_steps": 1090,
+          "wall_s": 85.852
+        },
+        "mixed_binary": {
+          "raw_bytes": 1048576,
+          "compressed_bytes": 725855,
+          "total_mdl_bpb": 5.537834,
+          "unigram_bpb": 6.753174,
+          "accepted_steps": 724,
+          "total_steps": 1084,
+          "wall_s": 86.704
+        }
+      },
+      "notes": "Discarded (+0.0220 bpb vs exp-0013 3.2350). repetitive (1.042) and english (3.830) improved, but rotating windows reduced total steps and hurt json/mixed_binary when combined with body_prob=50."
+    },
+    {
+      "exp_id": "exp-0015",
+      "parent_exp_id": "exp-0013",
+      "stage": 3,
+      "status": "discard",
+      "commit": "ba2258c",
+      "timestamp": "2026-11-28T22:41:48Z",
+      "title": "Fused softmax_nll_bits + super_batch_blocks=64 on fd75699 (contended)",
+      "hypothesis": "Adding fused softmax_nll_bits + _SUPER_BATCH_BLOCKS=64 on top of body_prob_pct=50/head_max_scale=32 increases throughput and drops mean_bpb.",
+      "change_summary": "Cherry-picked 95ef760 onto fd75699.",
+      "mean_bpb": 3.299438,
+      "delta_bpb": 0.064414,
+      "total_wall_s": 341.989,
+      "pytest_passed": true,
+      "datasets": {
+        "repetitive": {
+          "raw_bytes": 1048576,
+          "compressed_bytes": 152591,
+          "total_mdl_bpb": 1.164177,
+          "unigram_bpb": 3.903557,
+          "accepted_steps": 511,
+          "total_steps": 983,
+          "wall_s": 85.056
+        },
+        "json_records": {
+          "raw_bytes": 1048576,
+          "compressed_bytes": 350685,
+          "total_mdl_bpb": 2.675514,
+          "unigram_bpb": 4.442673,
+          "accepted_steps": 618,
+          "total_steps": 1144,
+          "wall_s": 84.703
+        },
+        "english_text": {
+          "raw_bytes": 1048576,
+          "compressed_bytes": 506348,
+          "total_mdl_bpb": 3.863129,
+          "unigram_bpb": 4.347038,
+          "accepted_steps": 563,
+          "total_steps": 1138,
+          "wall_s": 86.302
+        },
+        "mixed_binary": {
+          "raw_bytes": 1048576,
+          "compressed_bytes": 720232,
+          "total_mdl_bpb": 5.494934,
+          "unigram_bpb": 6.753174,
+          "accepted_steps": 735,
+          "total_steps": 1223,
+          "wall_s": 85.929
+        }
+      },
+      "notes": "Wave 4 (exp-speed). Discarded due to 3-way CPU/L3 contention cutting steps in half."
+    },
+    {
+      "exp_id": "exp-0016",
+      "parent_exp_id": "exp-0013",
+      "stage": 3,
+      "status": "discard",
+      "commit": "91f4d97",
+      "timestamp": "2026-11-28T22:41:48Z",
+      "title": "Reduce ES probes per step to active_k=2 (contended)",
+      "hypothesis": "Reducing active_k from 4 to 2 cuts per-step probes in half, fitting ~1.7x more sequential ES updates in 48.0s.",
+      "change_summary": "optimizer.py: active_k=2 (was 4).",
+      "mean_bpb": 3.262833,
+      "delta_bpb": 0.027809,
+      "total_wall_s": 343.965,
+      "pytest_passed": true,
+      "datasets": {
+        "repetitive": {
+          "raw_bytes": 1048576,
+          "compressed_bytes": 148158,
+          "total_mdl_bpb": 1.130356,
+          "unigram_bpb": 3.903557,
+          "accepted_steps": 751,
+          "total_steps": 1848,
+          "wall_s": 86.033
+        },
+        "json_records": {
+          "raw_bytes": 1048576,
+          "compressed_bytes": 344236,
+          "total_mdl_bpb": 2.626312,
+          "unigram_bpb": 4.442673,
+          "accepted_steps": 789,
+          "total_steps": 2171,
+          "wall_s": 84.839
+        },
+        "english_text": {
+          "raw_bytes": 1048576,
+          "compressed_bytes": 508201,
+          "total_mdl_bpb": 3.877266,
+          "unigram_bpb": 4.347038,
+          "accepted_steps": 760,
+          "total_steps": 1999,
+          "wall_s": 87.285
+        },
+        "mixed_binary": {
+          "raw_bytes": 1048576,
+          "compressed_bytes": 710069,
+          "total_mdl_bpb": 5.417397,
+          "unigram_bpb": 6.753174,
+          "accepted_steps": 941,
+          "total_steps": 2174,
+          "wall_s": 85.808
+        }
+      },
+      "notes": "Wave 4 (exp-algo). Best under 3-way contention (2x more steps than exp-speed/exp-arch), discarded vs uncontended exp-0013."
+    },
+    {
+      "exp_id": "exp-0017",
+      "parent_exp_id": "exp-0013",
+      "stage": 3,
+      "status": "discard",
+      "commit": "736404e",
+      "timestamp": "2026-11-28T22:41:48Z",
+      "title": "Sparse head_mode_schedule + faster bandit promotion (contended)",
+      "hypothesis": "Starting GROUP_HEAD on MODE_MEDIUM_SPARSE -> MODE_ULTRA_SPARSE reduces cross-token gradient interference in wte/lm_head.",
+      "change_summary": "optimizer.py: added head_mode_schedule=(1, 2, 0), probe_pct=25, warmup=2.",
+      "mean_bpb": 3.305691,
+      "delta_bpb": 0.070667,
+      "total_wall_s": 342.726,
+      "pytest_passed": true,
+      "datasets": {
+        "repetitive": {
+          "raw_bytes": 1048576,
+          "compressed_bytes": 155186,
+          "total_mdl_bpb": 1.183975,
+          "unigram_bpb": 3.903557,
+          "accepted_steps": 494,
+          "total_steps": 984,
+          "wall_s": 83.825
+        },
+        "json_records": {
+          "raw_bytes": 1048576,
+          "compressed_bytes": 355806,
+          "total_mdl_bpb": 2.714584,
+          "unigram_bpb": 4.442673,
+          "accepted_steps": 559,
+          "total_steps": 1086,
+          "wall_s": 86.351
+        },
+        "english_text": {
+          "raw_bytes": 1048576,
+          "compressed_bytes": 505441,
+          "total_mdl_bpb": 3.856209,
+          "unigram_bpb": 4.347038,
+          "accepted_steps": 551,
+          "total_steps": 1105,
+          "wall_s": 86.138
+        },
+        "mixed_binary": {
+          "raw_bytes": 1048576,
+          "compressed_bytes": 716701,
+          "total_mdl_bpb": 5.467995,
+          "unigram_bpb": 6.753174,
+          "accepted_steps": 680,
+          "total_steps": 1091,
+          "wall_s": 86.413
+        }
+      },
+      "notes": "Wave 4 (exp-arch). Beat uncontended exp-0013 on english_text (3.8562 vs 3.8599) even with half the steps under 3-way contention."
+    },
+    {
+      "exp_id": "exp-0018",
+      "parent_exp_id": "exp-0013",
+      "stage": 3,
+      "status": "discard",
+      "commit": "cb78a96",
+      "timestamp": "2026-11-28T22:48:23Z",
+      "title": "Combined Wave 4 stack uncontended (softmax_nll_bits + active_k=2 + sparse head)",
+      "hypothesis": "Combining all 3 Wave 4 changes uncontended recovers full throughput and beats exp-0013 (3.2350 bpb).",
+      "change_summary": "Cherry-picked 95ef760 + 91f4d97 + 736404e onto fd75699 (cb78a96).",
+      "mean_bpb": 3.26523,
+      "delta_bpb": 0.030206,
+      "total_wall_s": 348.067,
+      "pytest_passed": true,
+      "datasets": {
+        "repetitive": {
+          "raw_bytes": 1048576,
+          "compressed_bytes": 145782,
+          "total_mdl_bpb": 1.112228,
+          "unigram_bpb": 3.903557,
+          "accepted_steps": 802,
+          "total_steps": 2052,
+          "wall_s": 87.273
+        },
+        "json_records": {
+          "raw_bytes": 1048576,
+          "compressed_bytes": 344905,
+          "total_mdl_bpb": 2.631416,
+          "unigram_bpb": 4.442673,
+          "accepted_steps": 804,
+          "total_steps": 2102,
+          "wall_s": 86.327
+        },
+        "english_text": {
+          "raw_bytes": 1048576,
+          "compressed_bytes": 504710,
+          "total_mdl_bpb": 3.850632,
+          "unigram_bpb": 4.347038,
+          "accepted_steps": 763,
+          "total_steps": 2042,
+          "wall_s": 86.77
+        },
+        "mixed_binary": {
+          "raw_bytes": 1048576,
+          "compressed_bytes": 716524,
+          "total_mdl_bpb": 5.466644,
+          "unigram_bpb": 6.753174,
+          "accepted_steps": 868,
+          "total_steps": 2112,
+          "wall_s": 87.696
+        }
+      },
+      "notes": "Discarded (+0.0302 bpb vs exp-0013). Triggers hard stopping rule (no_improve_streak == 5). Reverted nov28-run1 to fd75699 (exp-0013, 3.235024 bpb)."
+    },
+    {
+      "exp_id": "exp-0019",
+      "parent_exp_id": "exp-0013",
+      "stage": 3,
+      "status": "discard",
+      "commit": "fd75699",
+      "timestamp": "2026-11-29T01:49:56Z",
+      "title": "Depth sweep: n_layers=3 (d_model=32, n_heads=2, d_ff=64)",
+      "hypothesis": "Increasing depth from 2 to 3 SAS-P layers adds hierarchical context capacity on 1 MiB, potentially beating 3.2350 bpb despite 13 vs 9 body matrices.",
+      "change_summary": "codec.py: DEFAULT_CODEC_MODEL_CONFIG = SASPConfig(n_layers=3).",
+      "mean_bpb": 3.264746,
+      "delta_bpb": 0.029722,
+      "total_wall_s": 332.913,
+      "pytest_passed": true,
+      "datasets": {
+        "repetitive": {
+          "raw_bytes": 1048576,
+          "compressed_bytes": 134278,
+          "total_mdl_bpb": 1.02446,
+          "unigram_bpb": 3.903557,
+          "accepted_steps": 682,
+          "total_steps": 1344,
+          "wall_s": 75.655
+        },
+        "json_records": {
+          "raw_bytes": 1048576,
+          "compressed_bytes": 360195,
+          "total_mdl_bpb": 2.74807,
+          "unigram_bpb": 4.442673,
+          "accepted_steps": 836,
+          "total_steps": 2082,
+          "wall_s": 76.09
+        },
+        "english_text": {
+          "raw_bytes": 1048576,
+          "compressed_bytes": 500109,
+          "total_mdl_bpb": 3.815529,
+          "unigram_bpb": 4.347038,
+          "accepted_steps": 487,
+          "total_steps": 1587,
+          "wall_s": 101.679
+        },
+        "mixed_binary": {
+          "raw_bytes": 1048576,
+          "compressed_bytes": 717085,
+          "total_mdl_bpb": 5.470924,
+          "unigram_bpb": 6.753174,
+          "accepted_steps": 536,
+          "total_steps": 775,
+          "wall_s": 79.488
+        }
+      },
+      "notes": "Depth/Width Wave. Beat n_layers=2 on repetitive (1.0245 vs 1.0860) and english_text (3.8155 vs 3.8599), but diluted ES updates across 13 body matrices hurt json_records (2.7481) and mixed_binary (5.4709)."
+    },
+    {
+      "exp_id": "exp-0020",
+      "parent_exp_id": "exp-0013",
+      "stage": 3,
+      "status": "discard",
+      "commit": "fd75699",
+      "timestamp": "2026-11-29T01:56:52Z",
+      "title": "Depth sweep: n_layers=4 (d_model=32, n_heads=2, d_ff=64)",
+      "hypothesis": "Increasing depth to 4 SAS-P layers further boosts compositional capacity on 1 MiB, testing depth scaling under fixed 48s ES budget.",
+      "change_summary": "codec.py: DEFAULT_CODEC_MODEL_CONFIG = SASPConfig(n_layers=4).",
+      "mean_bpb": 3.297095,
+      "delta_bpb": 0.062071,
+      "total_wall_s": 369.243,
+      "pytest_passed": true,
+      "datasets": {
+        "repetitive": {
+          "raw_bytes": 1048576,
+          "compressed_bytes": 127557,
+          "total_mdl_bpb": 0.973183,
+          "unigram_bpb": 3.903557,
+          "accepted_steps": 727,
+          "total_steps": 1519,
+          "wall_s": 81.945
+        },
+        "json_records": {
+          "raw_bytes": 1048576,
+          "compressed_bytes": 353428,
+          "total_mdl_bpb": 2.696442,
+          "unigram_bpb": 4.442673,
+          "accepted_steps": 752,
+          "total_steps": 1759,
+          "wall_s": 82.365
+        },
+        "english_text": {
+          "raw_bytes": 1048576,
+          "compressed_bytes": 507489,
+          "total_mdl_bpb": 3.871834,
+          "unigram_bpb": 4.347038,
+          "accepted_steps": 824,
+          "total_steps": 1807,
+          "wall_s": 83.339
+        },
+        "mixed_binary": {
+          "raw_bytes": 1048576,
+          "compressed_bytes": 740153,
+          "total_mdl_bpb": 5.646919,
+          "unigram_bpb": 6.753174,
+          "accepted_steps": 386,
+          "total_steps": 593,
+          "wall_s": 121.593
+        }
+      },
+      "notes": "Depth/Width Wave. Achieved first sub-1.0 bpb on repetitive (0.9732 bpb!), but 17 body matrices and slower passes hurt mixed_binary (5.6469, 593 steps) and json_records (2.6964)."
+    },
+    {
+      "exp_id": "exp-0021",
+      "parent_exp_id": "exp-0013",
+      "stage": 3,
+      "status": "keep",
+      "commit": "9f68191",
+      "timestamp": "2026-11-29T02:03:53Z",
+      "title": "Width sweep: d_model=48, n_heads=3, d_ff=96, n_layers=2",
+      "hypothesis": "Widening the 2-layer SAS-P model (d_model=48, n_heads=3, d_ff=96, d_head=16) adds comparable capacity to deeper models while keeping only 9 body matrices (avoiding ES matrix dilution), beating 3.2350 bpb.",
+      "change_summary": "codec.py: DEFAULT_CODEC_MODEL_CONFIG = SASPConfig(d_model=48, n_heads=3, d_ff=96, n_layers=2).",
+      "mean_bpb": 3.215161,
+      "delta_bpb": -0.019863,
+      "total_wall_s": 366.755,
+      "pytest_passed": true,
+      "datasets": {
+        "repetitive": {
+          "raw_bytes": 1048576,
+          "compressed_bytes": 137129,
+          "total_mdl_bpb": 1.046211,
+          "unigram_bpb": 3.903557,
+          "accepted_steps": 523,
+          "total_steps": 886,
+          "wall_s": 106.999
+        },
+        "json_records": {
+          "raw_bytes": 1048576,
+          "compressed_bytes": 362485,
+          "total_mdl_bpb": 2.765541,
+          "unigram_bpb": 4.442673,
+          "accepted_steps": 425,
+          "total_steps": 643,
+          "wall_s": 96.888
+        },
+        "english_text": {
+          "raw_bytes": 1048576,
+          "compressed_bytes": 496761,
+          "total_mdl_bpb": 3.789986,
+          "unigram_bpb": 4.347038,
+          "accepted_steps": 409,
+          "total_steps": 667,
+          "wall_s": 83.871
+        },
+        "mixed_binary": {
+          "raw_bytes": 1048576,
+          "compressed_bytes": 689295,
+          "total_mdl_bpb": 5.258904,
+          "unigram_bpb": 6.753174,
+          "accepted_steps": 1128,
+          "total_steps": 1868,
+          "wall_s": 78.997
+        }
+      },
+      "notes": "Depth/Width Wave WINNER! New all-time best 3.2152 bpb (-0.0199 vs exp-0013, -1.6465 below unigram). Width beat depth by keeping 9 body matrices while expanding hidden capacity 1.5x (english_text 3.7900, mixed_binary 5.2589, repetitive 1.0462)."
+    }
+  ]
+}
