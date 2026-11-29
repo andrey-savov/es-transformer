@@ -1,11 +1,11 @@
 {
-  "run_tag": "nov28-run2-wv-wo-bias",
-  "updated_at": "2026-11-29T03:08:32Z",
+  "run_tag": "nov28-run3-precision",
+  "updated_at": "2026-11-29T03:45:02Z",
   "current_stage": 3,
-  "no_improve_streak": 4,
-  "best_exp_id": "exp-0022",
-  "best_commit": "4c5df6b",
-  "best_bpb": 3.191622,
+  "no_improve_streak": 0,
+  "best_exp_id": "exp-0031",
+  "best_commit": "398cbd6",
+  "best_bpb": 3.152859,
   "stages": [
     {
       "stage": 1,
@@ -1484,6 +1484,276 @@
         }
       },
       "notes": "W_V/W_O/bias sweep. Strong 3.2348 bpb (repetitive 1.0189, mixed_binary 5.3586), 2nd best in sweep behind exp-0022 (32/2/64/2 + W_V/W_O/biases at 3.1916 bpb)."
+    },
+    {
+      "exp_id": "exp-0027",
+      "parent_exp_id": "exp-0022",
+      "stage": 3,
+      "status": "keep",
+      "commit": "bf959fe",
+      "timestamp": "2026-11-29T03:23:22Z",
+      "title": "Precision sweep: INT16 weights, Q8 activations (32/2/64/2 + W_V/W_O/biases)",
+      "hypothesis": "Upgrading weights from INT8 (Q7) to INT16 (Q15) with log-mantissa ES scales breaks the 1-LSB int8 floor and improves compression at fixed 48s budget.",
+      "change_summary": "codec.py: weight_bits=16, act_q_bits=8.",
+      "mean_bpb": 3.170342,
+      "delta_bpb": -0.02128,
+      "total_wall_s": 289.436,
+      "pytest_passed": true,
+      "datasets": {
+        "repetitive": {
+          "raw_bytes": 1048576,
+          "compressed_bytes": 136112,
+          "total_mdl_bpb": 1.038452,
+          "unigram_bpb": 3.903557,
+          "accepted_steps": 1009,
+          "total_steps": 2045,
+          "wall_s": 72.359
+        },
+        "json_records": {
+          "raw_bytes": 1048576,
+          "compressed_bytes": 329143,
+          "total_mdl_bpb": 2.511162,
+          "unigram_bpb": 4.442673,
+          "accepted_steps": 1143,
+          "total_steps": 2506,
+          "wall_s": 72.265
+        },
+        "english_text": {
+          "raw_bytes": 1048576,
+          "compressed_bytes": 498817,
+          "total_mdl_bpb": 3.805672,
+          "unigram_bpb": 4.347038,
+          "accepted_steps": 1009,
+          "total_steps": 2488,
+          "wall_s": 72.467
+        },
+        "mixed_binary": {
+          "raw_bytes": 1048576,
+          "compressed_bytes": 698100,
+          "total_mdl_bpb": 5.32608,
+          "unigram_bpb": 6.753174,
+          "accepted_steps": 1373,
+          "total_steps": 2559,
+          "wall_s": 72.344
+        }
+      },
+      "notes": "NEW ALL-TIME BEST 3.1703 bpb (-0.0213 vs INT8 exp-0022)! Beat INT8 on json_records (2.5112, -0.0355), english_text (3.8057, -0.0122), and mixed_binary (5.3261, -0.0424) while running faster (289.4s vs 295.3s)."
+    },
+    {
+      "exp_id": "exp-0028",
+      "parent_exp_id": "exp-0027",
+      "stage": 3,
+      "status": "keep",
+      "commit": "f91b60c",
+      "timestamp": "2026-11-29T03:29:03Z",
+      "title": "Precision sweep: INT16 weights, Q10 activations (1024-step EXP_LUT)",
+      "hypothesis": "Increasing discrete activation and EXP_LUT resolution from Q8 (256) to Q10 (1024) eliminates activation rounding noise for INT16 weights.",
+      "change_summary": "codec.py: weight_bits=16, act_q_bits=10.",
+      "mean_bpb": 3.168219,
+      "delta_bpb": -0.002123,
+      "total_wall_s": 290.25,
+      "pytest_passed": true,
+      "datasets": {
+        "repetitive": {
+          "raw_bytes": 1048576,
+          "compressed_bytes": 130011,
+          "total_mdl_bpb": 0.991905,
+          "unigram_bpb": 3.903557,
+          "accepted_steps": 1132,
+          "total_steps": 2098,
+          "wall_s": 72.643
+        },
+        "json_records": {
+          "raw_bytes": 1048576,
+          "compressed_bytes": 327632,
+          "total_mdl_bpb": 2.499634,
+          "unigram_bpb": 4.442673,
+          "accepted_steps": 1278,
+          "total_steps": 2438,
+          "wall_s": 72.523
+        },
+        "english_text": {
+          "raw_bytes": 1048576,
+          "compressed_bytes": 497693,
+          "total_mdl_bpb": 3.797096,
+          "unigram_bpb": 4.347038,
+          "accepted_steps": 765,
+          "total_steps": 2484,
+          "wall_s": 72.56
+        },
+        "mixed_binary": {
+          "raw_bytes": 1048576,
+          "compressed_bytes": 705723,
+          "total_mdl_bpb": 5.384239,
+          "unigram_bpb": 6.753174,
+          "accepted_steps": 1522,
+          "total_steps": 2553,
+          "wall_s": 72.524
+        }
+      },
+      "notes": "NEW ALL-TIME BEST 3.1682 bpb (-0.0021 vs Q8, -0.0234 vs INT8)! repetitive broke sub-1.0 bpb (0.9919) and json_records broke sub-2.5 bpb (2.4996) at identical wall time (290.25s)."
+    },
+    {
+      "exp_id": "exp-0029",
+      "parent_exp_id": "exp-0028",
+      "stage": 3,
+      "status": "discard",
+      "commit": "f91b60c",
+      "timestamp": "2026-11-29T03:34:19Z",
+      "title": "Precision sweep: INT16 weights, Q12 activations (4096-step EXP_LUT)",
+      "hypothesis": "Increasing activation/EXP_LUT resolution further from Q10 (1024) to Q12 (4096) tests whether finer activation granularity beats 3.1682 bpb.",
+      "change_summary": "codec.py: weight_bits=16, act_q_bits=12.",
+      "mean_bpb": 3.18268,
+      "delta_bpb": 0.014461,
+      "total_wall_s": 291.028,
+      "pytest_passed": true,
+      "datasets": {
+        "repetitive": {
+          "raw_bytes": 1048576,
+          "compressed_bytes": 129687,
+          "total_mdl_bpb": 0.989433,
+          "unigram_bpb": 3.903557,
+          "accepted_steps": 1227,
+          "total_steps": 2366,
+          "wall_s": 73.531
+        },
+        "json_records": {
+          "raw_bytes": 1048576,
+          "compressed_bytes": 332402,
+          "total_mdl_bpb": 2.536026,
+          "unigram_bpb": 4.442673,
+          "accepted_steps": 1228,
+          "total_steps": 2561,
+          "wall_s": 72.389
+        },
+        "english_text": {
+          "raw_bytes": 1048576,
+          "compressed_bytes": 506163,
+          "total_mdl_bpb": 3.861717,
+          "unigram_bpb": 4.347038,
+          "accepted_steps": 603,
+          "total_steps": 2533,
+          "wall_s": 72.455
+        },
+        "mixed_binary": {
+          "raw_bytes": 1048576,
+          "compressed_bytes": 700389,
+          "total_mdl_bpb": 5.343544,
+          "unigram_bpb": 6.753174,
+          "accepted_steps": 1444,
+          "total_steps": 2497,
+          "wall_s": 72.652
+        }
+      },
+      "notes": "Precision sweep. Beat Q10 on repetitive (0.9894) and mixed_binary (5.3435), but regressed on english_text (3.8617) and json_records (2.5360). Q10 selected as best act_q_bits for INT32/INT64."
+    },
+    {
+      "exp_id": "exp-0030",
+      "parent_exp_id": "exp-0028",
+      "stage": 3,
+      "status": "discard",
+      "commit": "f91b60c",
+      "timestamp": "2026-11-29T03:39:32Z",
+      "title": "Precision sweep: INT32 weights (Q23), Q10 activations",
+      "hypothesis": "Upgrading weights from INT16 (Q15) to INT32 (Q23) tests whether sub-int16 weight precision improves ES compression at fixed 48s budget.",
+      "change_summary": "codec.py: weight_bits=32, act_q_bits=10.",
+      "mean_bpb": 3.181602,
+      "delta_bpb": 0.013383,
+      "total_wall_s": 289.843,
+      "pytest_passed": true,
+      "datasets": {
+        "repetitive": {
+          "raw_bytes": 1048576,
+          "compressed_bytes": 128549,
+          "total_mdl_bpb": 0.980751,
+          "unigram_bpb": 3.903557,
+          "accepted_steps": 1211,
+          "total_steps": 2404,
+          "wall_s": 72.644
+        },
+        "json_records": {
+          "raw_bytes": 1048576,
+          "compressed_bytes": 334778,
+          "total_mdl_bpb": 2.554153,
+          "unigram_bpb": 4.442673,
+          "accepted_steps": 1125,
+          "total_steps": 2581,
+          "wall_s": 72.29
+        },
+        "english_text": {
+          "raw_bytes": 1048576,
+          "compressed_bytes": 498437,
+          "total_mdl_bpb": 3.802773,
+          "unigram_bpb": 4.347038,
+          "accepted_steps": 841,
+          "total_steps": 2553,
+          "wall_s": 72.496
+        },
+        "mixed_binary": {
+          "raw_bytes": 1048576,
+          "compressed_bytes": 706312,
+          "total_mdl_bpb": 5.388733,
+          "unigram_bpb": 6.753174,
+          "accepted_steps": 1513,
+          "total_steps": 2545,
+          "wall_s": 72.413
+        }
+      },
+      "notes": "Precision sweep. Beat INT8 (3.1916) by -0.0100 bpb and hit 0.9808 on repetitive, but did not beat INT16/Q10 (3.1682)."
+    },
+    {
+      "exp_id": "exp-0031",
+      "parent_exp_id": "exp-0028",
+      "stage": 3,
+      "status": "keep",
+      "commit": "398cbd6",
+      "timestamp": "2026-11-29T03:45:02Z",
+      "title": "Precision sweep: INT64 weights (Q40), Q10 activations",
+      "hypothesis": "Upgrading weights to INT64 (Q40, >1T levels, zero cast copy in int64 matmul) with Q10 activations eliminates weight quantization noise and cast overhead.",
+      "change_summary": "codec.py: weight_bits=64, act_q_bits=10.",
+      "mean_bpb": 3.152859,
+      "delta_bpb": -0.01536,
+      "total_wall_s": 288.537,
+      "pytest_passed": true,
+      "datasets": {
+        "repetitive": {
+          "raw_bytes": 1048576,
+          "compressed_bytes": 132713,
+          "total_mdl_bpb": 1.01252,
+          "unigram_bpb": 3.903557,
+          "accepted_steps": 1240,
+          "total_steps": 2423,
+          "wall_s": 72.233
+        },
+        "json_records": {
+          "raw_bytes": 1048576,
+          "compressed_bytes": 324970,
+          "total_mdl_bpb": 2.479324,
+          "unigram_bpb": 4.442673,
+          "accepted_steps": 1356,
+          "total_steps": 2627,
+          "wall_s": 71.92
+        },
+        "english_text": {
+          "raw_bytes": 1048576,
+          "compressed_bytes": 492120,
+          "total_mdl_bpb": 3.754578,
+          "unigram_bpb": 4.347038,
+          "accepted_steps": 1332,
+          "total_steps": 2596,
+          "wall_s": 72.226
+        },
+        "mixed_binary": {
+          "raw_bytes": 1048576,
+          "compressed_bytes": 703203,
+          "total_mdl_bpb": 5.365013,
+          "unigram_bpb": 6.753174,
+          "accepted_steps": 1498,
+          "total_steps": 2605,
+          "wall_s": 72.158
+        }
+      },
+      "notes": "NEW ALL-TIME BEST 3.1529 bpb (-0.0154 vs INT16/Q10, -0.0388 vs INT8/Q8, -1.7088 below unigram)! Fastest run of sweep (288.5s, zero int64 cast copy). New all-time bests on json_records (2.4793) and english_text (3.7546)!"
     }
   ]
 }
