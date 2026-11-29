@@ -21,7 +21,14 @@ from sas_compressor.primitives import compute_unigram_prior, probs_to_cdf
 
 _SUPER_BATCH_BLOCKS: int = 1024
 DEFAULT_CODEC_MODEL_CONFIG: SASPConfig = SASPConfig(
-    d_model=32, n_heads=2, d_ff=64, n_layers=2, use_wv_wo=True, use_biases=True
+    d_model=32,
+    n_heads=2,
+    d_ff=64,
+    n_layers=2,
+    use_wv_wo=True,
+    use_biases=True,
+    weight_bits=16,
+    act_q_bits=8,
 )
 
 
