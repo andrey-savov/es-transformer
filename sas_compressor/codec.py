@@ -20,6 +20,7 @@ from sas_compressor.perturbations import BatchStepRecord, apply_batch_step
 from sas_compressor.primitives import compute_unigram_prior, probs_to_cdf
 
 _SUPER_BATCH_BLOCKS: int = 1024
+DEFAULT_CODEC_MODEL_CONFIG: SASPConfig = SASPConfig(d_model=48, n_heads=3, d_ff=96, n_layers=2)
 
 
 def compress_with_stats(
@@ -43,7 +44,7 @@ def compress_with_stats(
         raise TypeError(f"data must be bytes-like, got {type(data).__name__}")
     raw = bytes(data)
 
-    cfg = model_config if model_config is not None else SASPConfig()
+    cfg = model_config if model_config is not None else DEFAULT_CODEC_MODEL_CONFIG
     model = SASPModel(cfg)
 
     if len(raw) == 0:
