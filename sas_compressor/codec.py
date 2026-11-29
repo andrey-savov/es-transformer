@@ -28,7 +28,7 @@ DEFAULT_CODEC_MODEL_CONFIG: SASPConfig = SASPConfig(
     use_wv_wo=True,
     use_biases=True,
     weight_bits=16,
-    act_q_bits=8,
+    act_q_bits=10,
 )
 
 
