@@ -324,6 +324,56 @@ class TestSASPModel(unittest.TestCase):
         )
         self.assertEqual(decompress(blob), sample)
 
+    def test_multi_precision_and_act_q_bits_invariants_and_roundtrip(self) -> None:
+        """Verify weight_bits in (16, 32, 64) and act_q_bits in (8, 10, 12): causal, KV-cache, EvalCache, roundtrip."""
+        from sas_compressor.codec import compress, decompress
+        from sas_compressor.optimizer import OptimizerConfig
+
+        sample = (b"ABCD1234-precision-test-pattern-" * 8)[:256]
+        rng = np.random.Generator(np.random.PCG64(27182))
+        tokens = rng.integers(0, 256, size=32, dtype=np.int64)
+        blocks = np.frombuffer(sample[:64], dtype=np.uint8).astype(np.int64).reshape(2, 32)
+
+        for wb, aqb in ((16, 8), (16, 10), (16, 12), (32, 10), (64, 12)):
+            cfg = SASPConfig(
+                d_model=32,
+                n_heads=2,
+                d_ff=64,
+                n_layers=2,
+                use_wv_wo=True,
+                use_biases=True,
+                weight_bits=wb,
+                act_q_bits=aqb,
+            )
+            m = SASPModel(cfg)
+            m.set_unigram_prior(compute_unigram_prior(sample))
+
+            # Causal prefix invariance
+            full_logits = m.forward_logits(tokens)
+            for k in (1, 8, 16, 32):
+                np.testing.assert_array_equal(m.forward_logits(tokens[:k]), full_logits[:k])
+
+            # KV-cache vs block-batch bit-exactness
+            block_probs = m.predict_block_probs_batch(blocks)
+            kv = m.init_kv_cache(2)
+            for pos in range(32):
+                prev = None if pos == 0 else blocks[:, pos - 1]
+                step_p = m.step_probs_batch(prev, pos, kv)
+                np.testing.assert_array_equal(step_p, block_probs[:, pos, :])
+
+            # EvalCache bit-exactness
+            cache = m.build_eval_cache(sample)
+            base_loss, _ = m.evaluate_sequence_loss(sample)
+            self.assertEqual(cache.base_loss, base_loss)
+
+            # Full lossless compress/decompress round-trip with ES steps
+            blob = compress(
+                sample,
+                model_config=cfg,
+                opt_config=OptimizerConfig(max_steps=8, eval_max_bytes=128),
+            )
+            self.assertEqual(decompress(blob), sample)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -23,6 +23,7 @@ import math
 
 import numpy as np
 
+from .perturbations import weight_precision_spec
 from .primitives import (
     EXP_LUT,
     EXP_LUT_MAX,
@@ -32,6 +33,7 @@ from .primitives import (
     decode_unigram_prior_bias,
     deterministic_softmax,
     fixed_point_nll_bits,
+    get_exp_lut,
     int_linear,
     int_rmsnorm,
     probs_to_cdf,
@@ -102,6 +104,8 @@ class SASPConfig:
     init_seed: int = 42
     use_wv_wo: bool = False
     use_biases: bool = False
+    weight_bits: int = 8
+    act_q_bits: int = 8
 
 
 class SASPModel:
@@ -117,9 +121,17 @@ class SASPModel:
         if cfg.context_len < 1:
             raise ValueError("context_len must be >= 1")
 
+        _, weight_q_bits, _ = weight_precision_spec(cfg.weight_bits)
+        get_exp_lut(cfg.act_q_bits)
+        self._weight_q_bits: int = weight_q_bits
+        self._act_q_bits: int = int(cfg.act_q_bits)
+        self._bias_shift: int = (weight_q_bits - 7) - (self._act_q_bits - 8)
+        self._embed_shift: int = self._act_q_bits - weight_q_bits
+        self._mlp_clip: int = 1 << (self._act_q_bits + 4)
+
         rng = np.random.Generator(np.random.PCG64(cfg.init_seed))
         self.params: dict[str, np.ndarray] = self._init_params(rng, cfg)
-        self.out_scale: np.int64 = np.int64(256)
+        self.out_scale: np.int64 = np.int64(1 << self._act_q_bits)
         self.unigram_prior: np.ndarray | None = None
         self.unigram_bias: np.ndarray | None = None
 
@@ -127,9 +139,15 @@ class SASPModel:
     def _init_params(
         rng: np.random.Generator, cfg: SASPConfig
     ) -> dict[str, np.ndarray]:
+        w_dtype, weight_q_bits, clip_max = weight_precision_spec(cfg.weight_bits)
+        q_shift = weight_q_bits - 7
+
         def rand_w(shape: tuple[int, ...], bound: int) -> np.ndarray:
-            arr = rng.integers(-bound, bound + 1, size=shape, dtype=np.int16)
-            return np.clip(arr, -127, 127).astype(np.int8)
+            if cfg.weight_bits == 8:
+                arr = rng.integers(-bound, bound + 1, size=shape, dtype=np.int16)
+                return np.clip(arr, -127, 127).astype(np.int8)
+            arr = rng.integers(-bound, bound + 1, size=shape, dtype=np.int64) << q_shift
+            return np.clip(arr, -clip_max, clip_max).astype(w_dtype)
 
         params: dict[str, np.ndarray] = {
             "wte": rand_w((cfg.vocab_size, cfg.d_model), 32),
@@ -145,18 +163,47 @@ class SASPModel:
             params[f"{p}_w_ff1"] = rand_w((cfg.d_model, cfg.d_ff), 8)
             params[f"{p}_w_ff2"] = rand_w((cfg.d_ff, cfg.d_model), 8)
             if cfg.use_biases:
-                params[f"{p}_b_q"] = np.zeros((cfg.d_model,), dtype=np.int8)
-                params[f"{p}_b_k"] = np.zeros((cfg.d_model,), dtype=np.int8)
+                params[f"{p}_b_q"] = np.zeros((cfg.d_model,), dtype=w_dtype)
+                params[f"{p}_b_k"] = np.zeros((cfg.d_model,), dtype=w_dtype)
                 if cfg.use_wv_wo:
-                    params[f"{p}_b_v"] = np.zeros((cfg.d_model,), dtype=np.int8)
-                    params[f"{p}_b_o"] = np.zeros((cfg.d_model,), dtype=np.int8)
-                params[f"{p}_b_ff1"] = np.zeros((cfg.d_ff,), dtype=np.int8)
-                params[f"{p}_b_ff2"] = np.zeros((cfg.d_model,), dtype=np.int8)
+                    params[f"{p}_b_v"] = np.zeros((cfg.d_model,), dtype=w_dtype)
+                    params[f"{p}_b_o"] = np.zeros((cfg.d_model,), dtype=w_dtype)
+                params[f"{p}_b_ff1"] = np.zeros((cfg.d_ff,), dtype=w_dtype)
+                params[f"{p}_b_ff2"] = np.zeros((cfg.d_model,), dtype=w_dtype)
 
         params["lm_head"] = rand_w((cfg.d_model, cfg.vocab_size), 1)
         if cfg.use_biases:
-            params["b_lm_head"] = np.zeros((cfg.vocab_size,), dtype=np.int8)
+            params["b_lm_head"] = np.zeros((cfg.vocab_size,), dtype=w_dtype)
         return params
+
+    def _linear(
+        self, x: np.ndarray, w: np.ndarray, bias: np.ndarray | None = None
+    ) -> np.ndarray:
+        """Precision-aware integer linear projection."""
+        return int_linear(
+            x,
+            w,
+            bias=bias,
+            weight_q_bits=self._weight_q_bits,
+            bias_shift=self._bias_shift,
+        )
+
+    def _rmsnorm(self, x: np.ndarray) -> np.ndarray:
+        """Precision-aware integer RMSNorm."""
+        return int_rmsnorm(x, act_q_bits=self._act_q_bits)
+
+    def _softmax(self, logits: np.ndarray) -> np.ndarray:
+        """Precision-aware integer softmax."""
+        return deterministic_softmax(logits, act_q_bits=self._act_q_bits)
+
+    def _scale_embed(self, arr: np.ndarray) -> np.ndarray:
+        """Shift summed embeddings from weight_q_bits to act_q_bits."""
+        s = self._embed_shift
+        if s > 0:
+            return arr << s
+        if s < 0:
+            return arr >> (-s)
+        return arr
 
     def _bias(self, key: str) -> np.ndarray | None:
         """Return int8 bias vector `key` when `use_biases=True`, else None."""
@@ -207,12 +254,19 @@ class SASPModel:
                 f"prior_u8 must have shape ({self.config.vocab_size},), got {arr.shape}"
             )
         self.unigram_prior = arr.copy()
-        self.unigram_bias = decode_unigram_prior_bias(self.unigram_prior)
+        self.unigram_bias = decode_unigram_prior_bias(
+            self.unigram_prior, act_q_bits=self._act_q_bits
+        )
 
     def clone(self) -> SASPModel:
-        """Return a deep copy of this model with identical int8 weights and prior."""
+        """Return a deep copy of this model with identical weights and prior."""
         cloned = SASPModel.__new__(SASPModel)
         cloned.config = self.config
+        cloned._weight_q_bits = self._weight_q_bits
+        cloned._act_q_bits = self._act_q_bits
+        cloned._bias_shift = self._bias_shift
+        cloned._embed_shift = self._embed_shift
+        cloned._mlp_clip = self._mlp_clip
         cloned.params = {k: v.copy() for k, v in self.params.items()}
         cloned.out_scale = self.out_scale
         cloned.unigram_prior = (
@@ -242,10 +296,12 @@ class SASPModel:
         b_size, seq_len, d_model = h_norm.shape
         n_heads = cfg.n_heads
         d_h = d_model // n_heads
-        attn_scale = math.isqrt(d_h * Q8 * Q8)
+        q_act = 1 << self._act_q_bits
+        attn_scale = math.isqrt(d_h * q_act * q_act)
+        exp_lut, exp_lut_max = get_exp_lut(self._act_q_bits)
 
         if cached_k is None:
-            k_all = int_linear(
+            k_all = self._linear(
                 h_norm, self.params[f"{p}_w_k"], bias=self._bias(f"{p}_b_k")
             )
             k_heads = k_all.reshape(b_size, seq_len, n_heads, d_h).transpose(0, 2, 1, 3)
@@ -254,7 +310,7 @@ class SASPModel:
 
         if cached_v is None:
             if cfg.use_wv_wo:
-                v_all = int_linear(
+                v_all = self._linear(
                     h_norm, self.params[f"{p}_w_v"], bias=self._bias(f"{p}_b_v")
                 )
             else:
@@ -264,7 +320,7 @@ class SASPModel:
             v_heads = cached_v
 
         if last_only:
-            q_last = int_linear(
+            q_last = self._linear(
                 h_norm[:, -1:, :], self.params[f"{p}_w_q"], bias=self._bias(f"{p}_b_q")
             )
             q_heads = q_last.reshape(b_size, 1, n_heads, d_h).transpose(0, 2, 1, 3)
@@ -272,8 +328,8 @@ class SASPModel:
             scores = np.matmul(q_heads, k_heads.transpose(0, 1, 3, 2)) // attn_scale
             max_s = np.max(scores, axis=-1, keepdims=True)
             shifted = max_s - scores
-            np.clip(shifted, 0, EXP_LUT_MAX, out=shifted)
-            weights = EXP_LUT[shifted]
+            np.clip(shifted, 0, exp_lut_max, out=shifted)
+            weights = exp_lut[shifted]
             w_sum = np.sum(weights, axis=-1, keepdims=True, dtype=np.int64)
             a_q12 = (weights * Q12) // w_sum  # (B, H, 1, T)
             c_q12 = Q12 // seq_len
@@ -284,13 +340,13 @@ class SASPModel:
                 .reshape(b_size, 1, d_model)
             )
             if cfg.use_wv_wo:
-                return int_linear(
+                return self._linear(
                     attn_concat, self.params[f"{p}_w_o"], bias=self._bias(f"{p}_b_o")
                 )
             return attn_concat
 
         if cached_q is None:
-            q_all = int_linear(
+            q_all = self._linear(
                 h_norm, self.params[f"{p}_w_q"], bias=self._bias(f"{p}_b_q")
             )
             q_heads = q_all.reshape(b_size, seq_len, n_heads, d_h).transpose(0, 2, 1, 3)
@@ -306,8 +362,8 @@ class SASPModel:
         masked_scores = np.where(mask_4d, scores, neg_inf)
         max_s = np.max(masked_scores, axis=-1, keepdims=True)
         shifted = max_s - masked_scores
-        np.clip(shifted, 0, EXP_LUT_MAX, out=shifted)
-        weights = np.where(mask_4d, EXP_LUT[shifted], np.int64(0))
+        np.clip(shifted, 0, exp_lut_max, out=shifted)
+        weights = np.where(mask_4d, exp_lut[shifted], np.int64(0))
         w_sum = np.sum(weights, axis=-1, keepdims=True, dtype=np.int64)
         a_q12 = (weights * Q12) // w_sum  # (B, H, T, T)
 
@@ -318,7 +374,7 @@ class SASPModel:
             .reshape(b_size, seq_len, d_model)
         )
         if cfg.use_wv_wo:
-            return int_linear(
+            return self._linear(
                 attn_concat, self.params[f"{p}_w_o"], bias=self._bias(f"{p}_b_o")
             )
         return attn_concat
@@ -326,11 +382,13 @@ class SASPModel:
     def _parallel_mlp(self, h_norm: np.ndarray, layer: int) -> np.ndarray:
         """Parallel ReLU MLP sub-block (with optional biases)."""
         p = f"layer{layer}"
-        hidden = int_linear(
+        hidden = self._linear(
             h_norm, self.params[f"{p}_w_ff1"], bias=self._bias(f"{p}_b_ff1")
         )
         np.maximum(hidden, 0, out=hidden)
-        return int_linear(
+        if self._weight_q_bits > 7:
+            np.minimum(hidden, self._mlp_clip, out=hidden)
+        return self._linear(
             hidden, self.params[f"{p}_w_ff2"], bias=self._bias(f"{p}_b_ff2")
         )
 
@@ -339,7 +397,7 @@ class SASPModel:
         cfg = self.config
         for layer in range(cfg.n_layers):
             is_last_layer = layer == cfg.n_layers - 1
-            h_norm = int_rmsnorm(x)
+            h_norm = self._rmsnorm(x)
             if last_only and is_last_layer:
                 attn_delta = self._shaped_causal_attention(h_norm, layer, last_only=True)
                 mlp_out = self._parallel_mlp(h_norm[:, -1:, :], layer)
@@ -350,8 +408,8 @@ class SASPModel:
                 x = x + attn_delta + ((_BETA_FF * mlp_out) >> 8)
             np.clip(x, -_ACT_CLIP, _ACT_CLIP, out=x)
 
-        h_final = int_rmsnorm(x)
-        logits = int_linear(
+        h_final = self._rmsnorm(x)
+        logits = self._linear(
             h_final, self.params["lm_head"], bias=self._bias("b_lm_head")
         )
         if self.unigram_bias is not None:
@@ -359,23 +417,23 @@ class SASPModel:
         return logits
 
     def _embed_tokens_batch(self, tokens_batch: np.ndarray) -> np.ndarray:
-        """Embed (B, T) token indices into initial Q8 int64 residual state."""
+        """Embed (B, T) token indices into initial Q_{act_q_bits} int64 residual state."""
         seq_len = tokens_batch.shape[1]
         tok = self.params["wte"][tokens_batch].astype(np.int64)
         pos = self.params["wpe"][:seq_len].astype(np.int64)[None, :, :]
-        return (tok + pos) << 1
+        return self._scale_embed(tok + pos)
 
     def _embed_bos_prefixed_batch(self, blocks: np.ndarray) -> np.ndarray:
         """Build (B, L, d_model) embeddings for block prediction: [BOS=wpe[0], b_0, ..., b_{L-2}]."""
         b_size, seq_len = blocks.shape
         d_model = self.config.d_model
         x0 = np.empty((b_size, seq_len, d_model), dtype=np.int64)
-        bos0 = self.params["wpe"][0].astype(np.int64) << 1
+        bos0 = self._scale_embed(self.params["wpe"][0].astype(np.int64))
         x0[:, 0, :] = bos0
         if seq_len > 1:
             tok = self.params["wte"][blocks[:, : seq_len - 1]].astype(np.int64)
             pos = self.params["wpe"][1:seq_len].astype(np.int64)[None, :, :]
-            x0[:, 1:, :] = (tok + pos) << 1
+            x0[:, 1:, :] = self._scale_embed(tok + pos)
         return x0
 
     def forward_logits(self, tokens: np.ndarray) -> np.ndarray:
@@ -394,7 +452,7 @@ class SASPModel:
     def predict_probs(self, tokens: np.ndarray) -> np.ndarray:
         """Compute (T, vocab_size) int64 probabilities summing to TOTAL_FREQ."""
         logits = self.forward_logits(tokens)
-        return deterministic_softmax(logits)
+        return self._softmax(logits)
 
     def predict_block_probs_batch(self, blocks: np.ndarray) -> np.ndarray:
         """Compute (B, L, vocab_size) int64 probs for non-overlapping blocks.
@@ -414,7 +472,7 @@ class SASPModel:
             return np.empty((0, seq_len, self.config.vocab_size), dtype=np.int64)
         x0 = self._embed_bos_prefixed_batch(arr)
         logits = self._forward_hidden(x0, last_only=False)
-        return deterministic_softmax(logits)
+        return self._softmax(logits)
 
     def init_kv_cache(self, batch_size: int) -> list[dict[str, np.ndarray]]:
         """Allocate integer KV-cache buffers for batched step-by-step decoding."""
@@ -454,12 +512,14 @@ class SASPModel:
         d_model = cfg.d_model
         n_heads = cfg.n_heads
         d_h = d_model // n_heads
-        attn_scale = math.isqrt(d_h * Q8 * Q8)
+        q_act = 1 << self._act_q_bits
+        attn_scale = math.isqrt(d_h * q_act * q_act)
+        exp_lut, exp_lut_max = get_exp_lut(self._act_q_bits)
         c_q12 = Q12 // (pos + 1)
 
         pos_vec = self.params["wpe"][pos].astype(np.int64)
         if pos == 0:
-            bos0 = pos_vec << 1
+            bos0 = self._scale_embed(pos_vec)
             x = np.broadcast_to(bos0[None, :], (b_size, d_model)).copy()
         else:
             if prev_tokens is None:
@@ -469,20 +529,22 @@ class SASPModel:
                 raise ValueError(
                     f"prev_tokens shape {pt.shape} does not match batch_size {b_size}"
                 )
-            x = (self.params["wte"][pt].astype(np.int64) + pos_vec[None, :]) << 1
+            x = self._scale_embed(
+                self.params["wte"][pt].astype(np.int64) + pos_vec[None, :]
+            )
 
         for layer in range(cfg.n_layers):
             p = f"layer{layer}"
-            h_norm = int_rmsnorm(x)  # (B, d_model)
+            h_norm = self._rmsnorm(x)  # (B, d_model)
 
-            q_t = int_linear(
+            q_t = self._linear(
                 h_norm, self.params[f"{p}_w_q"], bias=self._bias(f"{p}_b_q")
             ).reshape(b_size, n_heads, 1, d_h)
-            k_t = int_linear(
+            k_t = self._linear(
                 h_norm, self.params[f"{p}_w_k"], bias=self._bias(f"{p}_b_k")
             ).reshape(b_size, n_heads, 1, d_h)
             if cfg.use_wv_wo:
-                v_raw = int_linear(
+                v_raw = self._linear(
                     h_norm, self.params[f"{p}_w_v"], bias=self._bias(f"{p}_b_v")
                 )
             else:
@@ -499,14 +561,14 @@ class SASPModel:
             scores = np.matmul(q_t, k_seq.transpose(0, 1, 3, 2)) // attn_scale
             max_s = np.max(scores, axis=-1, keepdims=True)
             shifted = max_s - scores
-            np.clip(shifted, 0, EXP_LUT_MAX, out=shifted)
-            weights = EXP_LUT[shifted]
+            np.clip(shifted, 0, exp_lut_max, out=shifted)
+            weights = exp_lut[shifted]
             w_sum = np.sum(weights, axis=-1, keepdims=True, dtype=np.int64)
             a_q12 = (weights * Q12) // w_sum  # (B, H, 1, pos+1)
             a_delta = (_ATTN_BETA * a_q12 - _ATTN_GAMMA * c_q12) >> 8
             attn_concat = (np.matmul(a_delta, v_seq) >> 12).reshape(b_size, d_model)
             if cfg.use_wv_wo:
-                attn_delta = int_linear(
+                attn_delta = self._linear(
                     attn_concat, self.params[f"{p}_w_o"], bias=self._bias(f"{p}_b_o")
                 )
             else:
@@ -516,13 +578,13 @@ class SASPModel:
             x = x + attn_delta + ((_BETA_FF * mlp_out) >> 8)
             np.clip(x, -_ACT_CLIP, _ACT_CLIP, out=x)
 
-        h_final = int_rmsnorm(x)
-        logits = int_linear(
+        h_final = self._rmsnorm(x)
+        logits = self._linear(
             h_final, self.params["lm_head"], bias=self._bias("b_lm_head")
         )
         if self.unigram_bias is not None:
             logits = logits + self.unigram_bias
-        return deterministic_softmax(logits)
+        return self._softmax(logits)
 
     def predict_next_cdf(self, context_tokens: np.ndarray) -> np.ndarray:
         """Predict next-byte (vocab_size + 1,) int64 CDF given 1D context tokens.
@@ -540,14 +602,14 @@ class SASPModel:
         seq_len = ctx.size + 1
         d_model = self.config.d_model
         x0 = np.empty((1, seq_len, d_model), dtype=np.int64)
-        x0[0, 0, :] = self.params["wpe"][0].astype(np.int64) << 1
+        x0[0, 0, :] = self._scale_embed(self.params["wpe"][0].astype(np.int64))
         if ctx.size > 0:
             tok = self.params["wte"][ctx].astype(np.int64)
             pos = self.params["wpe"][1:seq_len].astype(np.int64)
-            x0[0, 1:, :] = (tok + pos) << 1
+            x0[0, 1:, :] = self._scale_embed(tok + pos)
 
         logits = self._forward_hidden(x0, last_only=True)[0, 0]
-        probs = deterministic_softmax(logits)
+        probs = self._softmax(logits)
         return probs_to_cdf(probs)
 
     def evaluate_sequence_loss(self, data: bytes) -> tuple[int, np.ndarray]:
@@ -598,10 +660,12 @@ class SASPModel:
         b_size, seq_len, d_model = h_norm.shape
         n_heads = cfg.n_heads
         d_h = d_model // n_heads
-        attn_scale = math.isqrt(d_h * Q8 * Q8)
+        q_act = 1 << self._act_q_bits
+        attn_scale = math.isqrt(d_h * q_act * q_act)
+        exp_lut, exp_lut_max = get_exp_lut(self._act_q_bits)
 
         if cached_k is None:
-            k_all = int_linear(
+            k_all = self._linear(
                 h_norm, self.params[f"{p}_w_k"], bias=self._bias(f"{p}_b_k")
             )
             k_heads = k_all.reshape(b_size, seq_len, n_heads, d_h).transpose(0, 2, 1, 3)
@@ -610,7 +674,7 @@ class SASPModel:
 
         if cached_v is None:
             if cfg.use_wv_wo:
-                v_all = int_linear(
+                v_all = self._linear(
                     h_norm, self.params[f"{p}_w_v"], bias=self._bias(f"{p}_b_v")
                 )
             else:
@@ -620,7 +684,7 @@ class SASPModel:
             v_heads = cached_v
 
         if cached_q is None:
-            q_all = int_linear(
+            q_all = self._linear(
                 h_norm, self.params[f"{p}_w_q"], bias=self._bias(f"{p}_b_q")
             )
             q_heads = q_all.reshape(b_size, seq_len, n_heads, d_h).transpose(0, 2, 1, 3)
@@ -633,8 +697,8 @@ class SASPModel:
         masked_scores = np.where(mask_4d, scores, neg_inf)
         max_s = np.max(masked_scores, axis=-1, keepdims=True)
         shifted = max_s - masked_scores
-        np.clip(shifted, 0, EXP_LUT_MAX, out=shifted)
-        weights = np.where(mask_4d, EXP_LUT[shifted], np.int64(0))
+        np.clip(shifted, 0, exp_lut_max, out=shifted)
+        weights = np.where(mask_4d, exp_lut[shifted], np.int64(0))
         w_sum = np.sum(weights, axis=-1, keepdims=True, dtype=np.int64)
         a_q12 = (weights * Q12) // w_sum
         a_delta = (_ATTN_BETA * a_q12 - _ATTN_GAMMA * c_q12) >> 8
@@ -644,7 +708,7 @@ class SASPModel:
             .reshape(b_size, seq_len, d_model)
         )
         if cfg.use_wv_wo:
-            attn_delta = int_linear(
+            attn_delta = self._linear(
                 attn_concat, self.params[f"{p}_w_o"], bias=self._bias(f"{p}_b_o")
             )
         else:
@@ -655,12 +719,12 @@ class SASPModel:
         self, h_final: np.ndarray, targets: np.ndarray
     ) -> int:
         """Compute exact integer sequence NLL from `h_final` via `lm_head` + softmax."""
-        logits = int_linear(
+        logits = self._linear(
             h_final, self.params["lm_head"], bias=self._bias("b_lm_head")
         )
         if self.unigram_bias is not None:
             logits = logits + self.unigram_bias
-        probs = deterministic_softmax(logits)
+        probs = self._softmax(logits)
         return fixed_point_nll_bits(probs.reshape(-1, self.config.vocab_size), targets)
 
     def _first_affected_stage(
@@ -718,15 +782,17 @@ class SASPModel:
 
             for layer in range(cfg.n_layers):
                 p = f"layer{layer}"
-                h_norm = int_rmsnorm(x)
+                h_norm = self._rmsnorm(x)
                 q_h, k_h, v_h, attn_concat, attn_delta = self._compute_layer_cache(
                     h_norm, layer
                 )
-                mlp_hidden = int_linear(
+                mlp_hidden = self._linear(
                     h_norm, self.params[f"{p}_w_ff1"], bias=self._bias(f"{p}_b_ff1")
                 )
                 np.maximum(mlp_hidden, 0, out=mlp_hidden)
-                mlp_out = int_linear(
+                if self._weight_q_bits > 7:
+                    np.minimum(mlp_hidden, self._mlp_clip, out=mlp_hidden)
+                mlp_out = self._linear(
                     mlp_hidden, self.params[f"{p}_w_ff2"], bias=self._bias(f"{p}_b_ff2")
                 )
                 x = x + attn_delta + ((_BETA_FF * mlp_out) >> 8)
@@ -742,7 +808,7 @@ class SASPModel:
                 mlp_outs.append(mlp_out)
                 x_outs.append(x)
 
-            h_final = int_rmsnorm(x)
+            h_final = self._rmsnorm(x)
             total_loss += self._head_loss_from_h_final(h_final, targets)
             chunks.append(
                 _EvalChunkCache(
@@ -793,7 +859,7 @@ class SASPModel:
 
             for layer in range(first_layer, n_layers):
                 if dirty:
-                    h_norm = int_rmsnorm(x)
+                    h_norm = self._rmsnorm(x)
                     attn_delta = self._shaped_causal_attention(
                         h_norm, layer, last_only=False
                     )
@@ -820,7 +886,7 @@ class SASPModel:
                             cached_v=None if v_ch else chunk.v_heads[layer],
                         )
                     elif o_ch and cfg.use_wv_wo:
-                        attn_delta = int_linear(
+                        attn_delta = self._linear(
                             chunk.attn_concat[layer],
                             self.params[f"{p}_w_o"],
                             bias=self._bias(f"{p}_b_o"),
@@ -831,7 +897,7 @@ class SASPModel:
                     if ff1_ch:
                         mlp_out = self._parallel_mlp(h_norm, layer)
                     elif ff2_ch:
-                        mlp_out = int_linear(
+                        mlp_out = self._linear(
                             chunk.mlp_hidden[layer],
                             self.params[f"{p}_w_ff2"],
                             bias=self._bias(f"{p}_b_ff2"),
@@ -843,7 +909,7 @@ class SASPModel:
                     np.clip(x, -_ACT_CLIP, _ACT_CLIP, out=x)
                     dirty = True
 
-            h_final = int_rmsnorm(x)
+            h_final = self._rmsnorm(x)
             total_loss += self._head_loss_from_h_final(h_final, chunk.targets)
 
         return total_loss
@@ -889,15 +955,17 @@ class SASPModel:
             for layer in range(first_layer, n_layers):
                 p = f"layer{layer}"
                 if dirty:
-                    h_norm = int_rmsnorm(x)
+                    h_norm = self._rmsnorm(x)
                     q_h, k_h, v_h, attn_concat, attn_delta = self._compute_layer_cache(
                         h_norm, layer
                     )
-                    mlp_hidden = int_linear(
+                    mlp_hidden = self._linear(
                         h_norm, self.params[f"{p}_w_ff1"], bias=self._bias(f"{p}_b_ff1")
                     )
                     np.maximum(mlp_hidden, 0, out=mlp_hidden)
-                    mlp_out = int_linear(
+                    if self._weight_q_bits > 7:
+                        np.minimum(mlp_hidden, self._mlp_clip, out=mlp_hidden)
+                    mlp_out = self._linear(
                         mlp_hidden,
                         self.params[f"{p}_w_ff2"],
                         bias=self._bias(f"{p}_b_ff2"),
@@ -939,7 +1007,7 @@ class SASPModel:
                         chunk.attn_concat[layer] = attn_concat
                         chunk.attn_delta[layer] = attn_delta
                     elif o_ch and cfg.use_wv_wo:
-                        attn_delta = int_linear(
+                        attn_delta = self._linear(
                             chunk.attn_concat[layer],
                             self.params[f"{p}_w_o"],
                             bias=self._bias(f"{p}_b_o"),
@@ -949,13 +1017,15 @@ class SASPModel:
                         attn_delta = chunk.attn_delta[layer]
 
                     if ff1_ch:
-                        mlp_hidden = int_linear(
+                        mlp_hidden = self._linear(
                             h_norm,
                             self.params[f"{p}_w_ff1"],
                             bias=self._bias(f"{p}_b_ff1"),
                         )
                         np.maximum(mlp_hidden, 0, out=mlp_hidden)
-                        mlp_out = int_linear(
+                        if self._weight_q_bits > 7:
+                            np.minimum(mlp_hidden, self._mlp_clip, out=mlp_hidden)
+                        mlp_out = self._linear(
                             mlp_hidden,
                             self.params[f"{p}_w_ff2"],
                             bias=self._bias(f"{p}_b_ff2"),
@@ -963,7 +1033,7 @@ class SASPModel:
                         chunk.mlp_hidden[layer] = mlp_hidden
                         chunk.mlp_out[layer] = mlp_out
                     elif ff2_ch:
-                        mlp_out = int_linear(
+                        mlp_out = self._linear(
                             chunk.mlp_hidden[layer],
                             self.params[f"{p}_w_ff2"],
                             bias=self._bias(f"{p}_b_ff2"),
@@ -977,7 +1047,7 @@ class SASPModel:
                     chunk.x_out[layer] = x
                     dirty = True
 
-            chunk.h_final = int_rmsnorm(x)
+            chunk.h_final = self._rmsnorm(x)
             if new_loss is None:
                 total_loss += self._head_loss_from_h_final(chunk.h_final, chunk.targets)
 

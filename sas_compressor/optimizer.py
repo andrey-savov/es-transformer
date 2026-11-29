@@ -35,9 +35,12 @@ from sas_compressor.perturbations import (
     _generate_single_matrix_delta,
     _group_matrix_names,
     apply_batch_step,
+    decode_scale_step,
     decode_sign_mask,
     derive_sub_seeds,
+    encode_scale_step,
     encode_sign_mask,
+    weight_precision_spec,
 )
 from sas_compressor.primitives import LOG_SCALE
 
@@ -217,8 +220,36 @@ def _apply_cached_deltas(
     """
     candidate.params = dict(base_params)
     signs = decode_sign_mask(sign_mask)
-    scale_i32 = np.int32(int(scale))
-    accum: dict[str, np.ndarray] = {}
+    cand_cfg = getattr(candidate, "config", None)
+    weight_bits = int(getattr(cand_cfg, "weight_bits", 8)) if cand_cfg is not None else 8
+    w_dtype, _, clip_max = weight_precision_spec(weight_bits)
+    step_mag = decode_scale_step(scale, weight_bits)
+
+    if weight_bits == 8:
+        scale_i32 = np.int32(step_mag)
+        accum: dict[str, np.ndarray] = {}
+        for k in range(len(deltas_by_k)):
+            sign_k = signs[k]
+            if sign_k == 0:
+                continue
+            key, base_noise = deltas_by_k[k]
+            if base_noise.size == 0:
+                continue
+            contrib = (np.int32(sign_k) * scale_i32) * base_noise
+            if key in accum:
+                accum[key] = accum[key] + contrib
+            else:
+                accum[key] = contrib
+
+        for key, delta in accum.items():
+            w = base_params[key].astype(np.int32)
+            candidate.params[key] = np.clip(w + delta, -clip_max, clip_max).astype(
+                w_dtype
+            )
+        return set(accum.keys())
+
+    scale_i64 = np.int64(step_mag)
+    accum_i64: dict[str, np.ndarray] = {}
     for k in range(len(deltas_by_k)):
         sign_k = signs[k]
         if sign_k == 0:
@@ -226,16 +257,16 @@ def _apply_cached_deltas(
         key, base_noise = deltas_by_k[k]
         if base_noise.size == 0:
             continue
-        contrib = (np.int32(sign_k) * scale_i32) * base_noise
-        if key in accum:
-            accum[key] = accum[key] + contrib
+        contrib = (np.int64(sign_k) * scale_i64) * base_noise.astype(np.int64)
+        if key in accum_i64:
+            accum_i64[key] = accum_i64[key] + contrib
         else:
-            accum[key] = contrib
+            accum_i64[key] = contrib
 
-    for key, delta in accum.items():
-        w = base_params[key].astype(np.int32)
-        candidate.params[key] = np.clip(w + delta, -127, 127).astype(np.int8)
-    return set(accum.keys())
+    for key, delta in accum_i64.items():
+        w = base_params[key].astype(np.int64)
+        candidate.params[key] = np.clip(w + delta, -clip_max, clip_max).astype(w_dtype)
+    return set(accum_i64.keys())
 
 
 def _score_candidate(
@@ -276,6 +307,9 @@ def optimize_model(
 
     model_cfg = getattr(model, "config", None)
     context_len = int(getattr(model_cfg, "context_len", 32)) if model_cfg is not None else 32
+    weight_bits = int(getattr(model_cfg, "weight_bits", 8)) if model_cfg is not None else 8
+    w_dtype, weight_q_bits, clip_max = weight_precision_spec(weight_bits)
+    q_shift = weight_q_bits - 7
     eval_data = _select_eval_data(data, context_len, config.eval_max_bytes)
 
     use_cache = hasattr(model, "build_eval_cache") and hasattr(
@@ -324,8 +358,32 @@ def optimize_model(
         else:
             g_init = max(min_scale, min(g_max, int(config.head_init_scale)))
 
-        max_scale_by_group[g] = g_max
-        init_scale_by_group[g] = g_init
+        if weight_bits == 8:
+            max_scale_by_group[g] = g_max
+            init_scale_by_group[g] = g_init
+        else:
+            max_scale_by_group[g] = encode_scale_step(g_max << q_shift, weight_bits)
+            init_scale_by_group[g] = encode_scale_step(g_init << q_shift, weight_bits)
+
+    if weight_bits > 8:
+        min_scale = 1
+
+    def _double_scale(cur_s: int, g_max_s: int) -> int:
+        if weight_bits == 8:
+            return min(g_max_s, cur_s * 2)
+        nxt = cur_s + 4 if cur_s >= 4 else cur_s * 2
+        return min(g_max_s, nxt)
+
+    def _halve_scale(cur_s: int) -> int:
+        if weight_bits == 8:
+            return max(min_scale, cur_s // 2)
+        nxt = cur_s - 4 if cur_s > 4 else cur_s // 2
+        return max(min_scale, nxt)
+
+    def _mid_scale(cur_s: int, s_dbl: int) -> int:
+        if weight_bits == 8:
+            return cur_s + (cur_s // 2)
+        return (cur_s + s_dbl) // 2
 
     # Snapshot initial weights for post-search optimal MDL prefix replay
     initial_params = {k: v.copy() for k, v in model.params.items()}
@@ -402,7 +460,9 @@ def optimize_model(
         winners_list: list[tuple[int, int, int, int]] = []
         all_zero_delta = True
         best_probe_loss = -1
-        scale_i32 = np.int32(int(s))
+        step_mag = decode_scale_step(s, weight_bits)
+        scale_i32 = np.int32(step_mag) if weight_bits == 8 else np.int32(0)
+        scale_i64 = np.int64(step_mag)
 
         for k in range(active_k):
             key_k, base_noise_k = _generate_single_matrix_delta(
@@ -413,21 +473,37 @@ def optimize_model(
             if base_noise_k.size == 0:
                 loss_pos = best_loss
                 loss_neg = best_loss
-            else:
+            elif weight_bits == 8:
                 w_i32 = base_params[key_k].astype(np.int32)
                 scaled_delta = scale_i32 * base_noise_k
                 changed_k = {key_k}
 
                 candidate.params = dict(base_params)
                 candidate.params[key_k] = np.clip(
-                    w_i32 + scaled_delta, -127, 127
-                ).astype(np.int8)
+                    w_i32 + scaled_delta, -clip_max, clip_max
+                ).astype(w_dtype)
                 loss_pos = _score_candidate(candidate, eval_cache, changed_k, eval_data)
 
                 candidate.params = dict(base_params)
                 candidate.params[key_k] = np.clip(
-                    w_i32 - scaled_delta, -127, 127
-                ).astype(np.int8)
+                    w_i32 - scaled_delta, -clip_max, clip_max
+                ).astype(w_dtype)
+                loss_neg = _score_candidate(candidate, eval_cache, changed_k, eval_data)
+            else:
+                w_i64 = base_params[key_k].astype(np.int64)
+                scaled_delta = scale_i64 * base_noise_k.astype(np.int64)
+                changed_k = {key_k}
+
+                candidate.params = dict(base_params)
+                candidate.params[key_k] = np.clip(
+                    w_i64 + scaled_delta, -clip_max, clip_max
+                ).astype(w_dtype)
+                loss_pos = _score_candidate(candidate, eval_cache, changed_k, eval_data)
+
+                candidate.params = dict(base_params)
+                candidate.params[key_k] = np.clip(
+                    w_i64 - scaled_delta, -clip_max, clip_max
+                ).astype(w_dtype)
                 loss_neg = _score_candidate(candidate, eval_cache, changed_k, eval_data)
 
             if loss_pos != best_loss or loss_neg != best_loss:
@@ -449,7 +525,7 @@ def optimize_model(
         # 4. Handle zero winners (reject with anti-truncation or 6-miss hysteresis)
         if not winners_list:
             if all_zero_delta:
-                scale_by_gm[gm] = min(g_max_scale, s * 2)
+                scale_by_gm[gm] = _double_scale(s, g_max_scale)
                 win[gm].append((0, 0))
                 trajectory.append(
                     TrajectoryEntry(
@@ -472,7 +548,7 @@ def optimize_model(
                 if best_probe_loss > best_loss:
                     consec_overshoots[gm] += 1
                     if consec_overshoots[gm] >= overshoot_limit:
-                        scale_by_gm[gm] = max(min_scale, s // 2)
+                        scale_by_gm[gm] = _halve_scale(s)
                         consec_overshoots[gm] = 0
                 win[gm].append((0, 0))
                 trajectory.append(
@@ -539,7 +615,7 @@ def optimize_model(
             best_cand_loss = best_mask_loss
             backtracked = False
 
-            s2 = min(g_max_scale, s * 2)
+            s2 = _double_scale(s, g_max_scale)
             if s2 > s:
                 s2_keys = _apply_cached_deltas(
                     candidate, base_params, deltas_by_k, best_mask, s2
@@ -558,7 +634,7 @@ def optimize_model(
                 else:
                     backtracked = True
                     if s >= 2:
-                        s_mid = s + (s // 2)
+                        s_mid = _mid_scale(s, s2)
                         if s < s_mid < s2:
                             mid_keys = _apply_cached_deltas(
                                 candidate, base_params, deltas_by_k, best_mask, s_mid

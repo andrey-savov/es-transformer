@@ -21,7 +21,10 @@ _UNIGRAM_PRIOR_LEN: int = 256
 _FLAG_HAS_PRIOR: int = 0x01
 _FLAG_USE_WV_WO: int = 0x10
 _FLAG_USE_BIASES: int = 0x20
-_VALID_FLAGS_MASK: int = _FLAG_HAS_PRIOR | _FLAG_USE_WV_WO | _FLAG_USE_BIASES
+_FLAG_EXT_PREC: int = 0x40
+_VALID_FLAGS_MASK: int = (
+    _FLAG_HAS_PRIOR | _FLAG_USE_WV_WO | _FLAG_USE_BIASES | _FLAG_EXT_PREC
+)
 
 # 32-bit range with byte renormalization and carry propagation (LZMA/Schindler style).
 # Invariant before every symbol: rng >= _TOP (2^24), so r = rng >> 14 >= 1024 >= 1.
@@ -49,6 +52,13 @@ def _get_field(obj: Any, name: str) -> int:
     if isinstance(obj, dict):
         return int(obj[name])
     return int(getattr(obj, name))
+
+
+def _get_int_field(obj: Any, name: str, default: int) -> int:
+    """Extract an optional integer field from a dict or object."""
+    if isinstance(obj, dict):
+        return int(obj.get(name, default))
+    return int(getattr(obj, name, default))
 
 
 def _get_bool_field(obj: Any, name: str) -> bool:
@@ -388,6 +398,10 @@ def pack_bitstream(
         )
     )
 
+    weight_bits = _get_int_field(model_config, "weight_bits", 8)
+    act_q_bits = _get_int_field(model_config, "act_q_bits", 8)
+    has_ext_prec = (weight_bits != 8) or (act_q_bits != 8)
+
     flags = 0
     if prior_bytes is not None:
         flags |= _FLAG_HAS_PRIOR
@@ -395,8 +409,13 @@ def pack_bitstream(
         flags |= _FLAG_USE_WV_WO
     if _get_bool_field(model_config, "use_biases"):
         flags |= _FLAG_USE_BIASES
+    if has_ext_prec:
+        flags |= _FLAG_EXT_PREC
 
     out.append(flags)
+    if has_ext_prec:
+        out.append(weight_bits & 0xFF)
+        out.append(act_q_bits & 0xFF)
     if prior_bytes is not None:
         out.extend(prior_bytes)
 
@@ -463,6 +482,16 @@ def unpack_bitstream(
     has_prior = (flags & _FLAG_HAS_PRIOR) != 0
     use_wv_wo = (flags & _FLAG_USE_WV_WO) != 0
     use_biases = (flags & _FLAG_USE_BIASES) != 0
+    has_ext_prec = (flags & _FLAG_EXT_PREC) != 0
+
+    weight_bits = 8
+    act_q_bits = 8
+    if has_ext_prec:
+        if len(buf) < offset + 2 + _PAYLOAD_LEN_STRUCT.size:
+            raise ValueError("Bitstream is truncated in precision metadata.")
+        weight_bits = buf[offset]
+        act_q_bits = buf[offset + 1]
+        offset += 2
 
     unigram_prior: np.ndarray | None
     if not has_prior:
@@ -516,4 +545,7 @@ def unpack_bitstream(
         config_dict["use_wv_wo"] = True
     if use_biases:
         config_dict["use_biases"] = True
+    if has_ext_prec:
+        config_dict["weight_bits"] = weight_bits
+        config_dict["act_q_bits"] = act_q_bits
     return original_len, config_dict, step_dicts, payload, unigram_prior
