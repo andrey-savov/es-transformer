@@ -75,6 +75,7 @@ class _EvalChunkCache:
     q_heads: list[np.ndarray]
     k_heads: list[np.ndarray]
     v_heads: list[np.ndarray]
+    attn_concat: list[np.ndarray]
     attn_delta: list[np.ndarray]
     mlp_hidden: list[np.ndarray]
     mlp_out: list[np.ndarray]
@@ -99,6 +100,8 @@ class SASPConfig:
     n_layers: int = 2
     context_len: int = 32
     init_seed: int = 42
+    use_wv_wo: bool = False
+    use_biases: bool = False
 
 
 class SASPModel:
@@ -136,20 +139,46 @@ class SASPModel:
             p = f"layer{layer}"
             params[f"{p}_w_q"] = rand_w((cfg.d_model, cfg.d_model), 8)
             params[f"{p}_w_k"] = rand_w((cfg.d_model, cfg.d_model), 8)
+            if cfg.use_wv_wo:
+                params[f"{p}_w_v"] = rand_w((cfg.d_model, cfg.d_model), 8)
+                params[f"{p}_w_o"] = rand_w((cfg.d_model, cfg.d_model), 8)
             params[f"{p}_w_ff1"] = rand_w((cfg.d_model, cfg.d_ff), 8)
             params[f"{p}_w_ff2"] = rand_w((cfg.d_ff, cfg.d_model), 8)
+            if cfg.use_biases:
+                params[f"{p}_b_q"] = np.zeros((cfg.d_model,), dtype=np.int8)
+                params[f"{p}_b_k"] = np.zeros((cfg.d_model,), dtype=np.int8)
+                if cfg.use_wv_wo:
+                    params[f"{p}_b_v"] = np.zeros((cfg.d_model,), dtype=np.int8)
+                    params[f"{p}_b_o"] = np.zeros((cfg.d_model,), dtype=np.int8)
+                params[f"{p}_b_ff1"] = np.zeros((cfg.d_ff,), dtype=np.int8)
+                params[f"{p}_b_ff2"] = np.zeros((cfg.d_model,), dtype=np.int8)
 
         params["lm_head"] = rand_w((cfg.d_model, cfg.vocab_size), 1)
+        if cfg.use_biases:
+            params["b_lm_head"] = np.zeros((cfg.vocab_size,), dtype=np.int8)
         return params
 
+    def _bias(self, key: str) -> np.ndarray | None:
+        """Return int8 bias vector `key` when `use_biases=True`, else None."""
+        if not self.config.use_biases:
+            return None
+        return self.params[key]
+
     def body_matrix_names(self) -> list[str]:
-        """Return ordered names of body matrices (wpe + per-layer Wq, Wk, W1, W2)."""
+        """Return ordered names of body matrices (wpe + per-layer attention & MLP params)."""
+        cfg = self.config
         names: list[str] = ["wpe"]
-        for layer in range(self.config.n_layers):
+        for layer in range(cfg.n_layers):
             p = f"layer{layer}"
-            names.extend(
-                [f"{p}_w_q", f"{p}_w_k", f"{p}_w_ff1", f"{p}_w_ff2"]
-            )
+            names.extend([f"{p}_w_q", f"{p}_w_k"])
+            if cfg.use_wv_wo:
+                names.extend([f"{p}_w_v", f"{p}_w_o"])
+            names.extend([f"{p}_w_ff1", f"{p}_w_ff2"])
+            if cfg.use_biases:
+                names.extend([f"{p}_b_q", f"{p}_b_k"])
+                if cfg.use_wv_wo:
+                    names.extend([f"{p}_b_v", f"{p}_b_o"])
+                names.extend([f"{p}_b_ff1", f"{p}_b_ff2"])
         return names
 
     def body_matrices(self) -> list[np.ndarray]:
@@ -157,7 +186,9 @@ class SASPModel:
         return [self.params[k] for k in self.body_matrix_names()]
 
     def head_matrix_names(self) -> list[str]:
-        """Return ordered names of head matrices (`wte`, `lm_head`)."""
+        """Return ordered names of head matrices (`wte`, `lm_head`, and optional `b_lm_head`)."""
+        if self.config.use_biases:
+            return ["wte", "lm_head", "b_lm_head"]
         return ["wte", "lm_head"]
 
     def head_matrices(self) -> list[np.ndarray]:
@@ -214,18 +245,28 @@ class SASPModel:
         attn_scale = math.isqrt(d_h * Q8 * Q8)
 
         if cached_k is None:
-            k_all = int_linear(h_norm, self.params[f"{p}_w_k"])
+            k_all = int_linear(
+                h_norm, self.params[f"{p}_w_k"], bias=self._bias(f"{p}_b_k")
+            )
             k_heads = k_all.reshape(b_size, seq_len, n_heads, d_h).transpose(0, 2, 1, 3)
         else:
             k_heads = cached_k
 
         if cached_v is None:
-            v_heads = h_norm.reshape(b_size, seq_len, n_heads, d_h).transpose(0, 2, 1, 3)
+            if cfg.use_wv_wo:
+                v_all = int_linear(
+                    h_norm, self.params[f"{p}_w_v"], bias=self._bias(f"{p}_b_v")
+                )
+            else:
+                v_all = h_norm
+            v_heads = v_all.reshape(b_size, seq_len, n_heads, d_h).transpose(0, 2, 1, 3)
         else:
             v_heads = cached_v
 
         if last_only:
-            q_last = int_linear(h_norm[:, -1:, :], self.params[f"{p}_w_q"])
+            q_last = int_linear(
+                h_norm[:, -1:, :], self.params[f"{p}_w_q"], bias=self._bias(f"{p}_b_q")
+            )
             q_heads = q_last.reshape(b_size, 1, n_heads, d_h).transpose(0, 2, 1, 3)
             # scores: (B, H, 1, T)
             scores = np.matmul(q_heads, k_heads.transpose(0, 1, 3, 2)) // attn_scale
@@ -237,11 +278,21 @@ class SASPModel:
             a_q12 = (weights * Q12) // w_sum  # (B, H, 1, T)
             c_q12 = Q12 // seq_len
             a_delta = (_ATTN_BETA * a_q12 - _ATTN_GAMMA * c_q12) >> 8
-            attn_delta = np.matmul(a_delta, v_heads) >> 12  # (B, H, 1, d_h)
-            return attn_delta.transpose(0, 2, 1, 3).reshape(b_size, 1, d_model)
+            attn_concat = (
+                (np.matmul(a_delta, v_heads) >> 12)
+                .transpose(0, 2, 1, 3)
+                .reshape(b_size, 1, d_model)
+            )
+            if cfg.use_wv_wo:
+                return int_linear(
+                    attn_concat, self.params[f"{p}_w_o"], bias=self._bias(f"{p}_b_o")
+                )
+            return attn_concat
 
         if cached_q is None:
-            q_all = int_linear(h_norm, self.params[f"{p}_w_q"])
+            q_all = int_linear(
+                h_norm, self.params[f"{p}_w_q"], bias=self._bias(f"{p}_b_q")
+            )
             q_heads = q_all.reshape(b_size, seq_len, n_heads, d_h).transpose(0, 2, 1, 3)
         else:
             q_heads = cached_q
@@ -261,15 +312,27 @@ class SASPModel:
         a_q12 = (weights * Q12) // w_sum  # (B, H, T, T)
 
         a_delta = (_ATTN_BETA * a_q12 - _ATTN_GAMMA * c_q12) >> 8
-        attn_delta = np.matmul(a_delta, v_heads) >> 12  # (B, H, T, d_h)
-        return attn_delta.transpose(0, 2, 1, 3).reshape(b_size, seq_len, d_model)
+        attn_concat = (
+            (np.matmul(a_delta, v_heads) >> 12)
+            .transpose(0, 2, 1, 3)
+            .reshape(b_size, seq_len, d_model)
+        )
+        if cfg.use_wv_wo:
+            return int_linear(
+                attn_concat, self.params[f"{p}_w_o"], bias=self._bias(f"{p}_b_o")
+            )
+        return attn_concat
 
     def _parallel_mlp(self, h_norm: np.ndarray, layer: int) -> np.ndarray:
-        """Bias-free parallel ReLU MLP sub-block."""
+        """Parallel ReLU MLP sub-block (with optional biases)."""
         p = f"layer{layer}"
-        hidden = int_linear(h_norm, self.params[f"{p}_w_ff1"])
+        hidden = int_linear(
+            h_norm, self.params[f"{p}_w_ff1"], bias=self._bias(f"{p}_b_ff1")
+        )
         np.maximum(hidden, 0, out=hidden)
-        return int_linear(hidden, self.params[f"{p}_w_ff2"])
+        return int_linear(
+            hidden, self.params[f"{p}_w_ff2"], bias=self._bias(f"{p}_b_ff2")
+        )
 
     def _forward_hidden(self, x: np.ndarray, last_only: bool = False) -> np.ndarray:
         """Run all SAS-P layers and untied lm_head on initial residual state (B, T, d_model)."""
@@ -288,7 +351,9 @@ class SASPModel:
             np.clip(x, -_ACT_CLIP, _ACT_CLIP, out=x)
 
         h_final = int_rmsnorm(x)
-        logits = int_linear(h_final, self.params["lm_head"])
+        logits = int_linear(
+            h_final, self.params["lm_head"], bias=self._bias("b_lm_head")
+        )
         if self.unigram_bias is not None:
             logits = logits + self.unigram_bias
         return logits
@@ -410,13 +475,19 @@ class SASPModel:
             p = f"layer{layer}"
             h_norm = int_rmsnorm(x)  # (B, d_model)
 
-            q_t = int_linear(h_norm, self.params[f"{p}_w_q"]).reshape(
-                b_size, n_heads, 1, d_h
-            )
-            k_t = int_linear(h_norm, self.params[f"{p}_w_k"]).reshape(
-                b_size, n_heads, 1, d_h
-            )
-            v_t = h_norm.reshape(b_size, n_heads, 1, d_h)
+            q_t = int_linear(
+                h_norm, self.params[f"{p}_w_q"], bias=self._bias(f"{p}_b_q")
+            ).reshape(b_size, n_heads, 1, d_h)
+            k_t = int_linear(
+                h_norm, self.params[f"{p}_w_k"], bias=self._bias(f"{p}_b_k")
+            ).reshape(b_size, n_heads, 1, d_h)
+            if cfg.use_wv_wo:
+                v_raw = int_linear(
+                    h_norm, self.params[f"{p}_w_v"], bias=self._bias(f"{p}_b_v")
+                )
+            else:
+                v_raw = h_norm
+            v_t = v_raw.reshape(b_size, n_heads, 1, d_h)
 
             cache_l = kv_cache[layer]
             cache_l["k"][:, :, pos : pos + 1, :] = k_t
@@ -433,14 +504,22 @@ class SASPModel:
             w_sum = np.sum(weights, axis=-1, keepdims=True, dtype=np.int64)
             a_q12 = (weights * Q12) // w_sum  # (B, H, 1, pos+1)
             a_delta = (_ATTN_BETA * a_q12 - _ATTN_GAMMA * c_q12) >> 8
-            attn_delta = (np.matmul(a_delta, v_seq) >> 12).reshape(b_size, d_model)
+            attn_concat = (np.matmul(a_delta, v_seq) >> 12).reshape(b_size, d_model)
+            if cfg.use_wv_wo:
+                attn_delta = int_linear(
+                    attn_concat, self.params[f"{p}_w_o"], bias=self._bias(f"{p}_b_o")
+                )
+            else:
+                attn_delta = attn_concat
 
             mlp_out = self._parallel_mlp(h_norm, layer)
             x = x + attn_delta + ((_BETA_FF * mlp_out) >> 8)
             np.clip(x, -_ACT_CLIP, _ACT_CLIP, out=x)
 
         h_final = int_rmsnorm(x)
-        logits = int_linear(h_final, self.params["lm_head"])
+        logits = int_linear(
+            h_final, self.params["lm_head"], bias=self._bias("b_lm_head")
+        )
         if self.unigram_bias is not None:
             logits = logits + self.unigram_bias
         return deterministic_softmax(logits)
@@ -512,8 +591,8 @@ class SASPModel:
         cached_q: np.ndarray | None = None,
         cached_k: np.ndarray | None = None,
         cached_v: np.ndarray | None = None,
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-        """Compute attention heads and output for one layer, returning `(q, k, v, attn_delta)`."""
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """Compute attention heads and output for one layer, returning `(q, k, v, attn_concat, attn_delta)`."""
         cfg = self.config
         p = f"layer{layer}"
         b_size, seq_len, d_model = h_norm.shape
@@ -522,18 +601,28 @@ class SASPModel:
         attn_scale = math.isqrt(d_h * Q8 * Q8)
 
         if cached_k is None:
-            k_all = int_linear(h_norm, self.params[f"{p}_w_k"])
+            k_all = int_linear(
+                h_norm, self.params[f"{p}_w_k"], bias=self._bias(f"{p}_b_k")
+            )
             k_heads = k_all.reshape(b_size, seq_len, n_heads, d_h).transpose(0, 2, 1, 3)
         else:
             k_heads = cached_k
 
         if cached_v is None:
-            v_heads = h_norm.reshape(b_size, seq_len, n_heads, d_h).transpose(0, 2, 1, 3)
+            if cfg.use_wv_wo:
+                v_all = int_linear(
+                    h_norm, self.params[f"{p}_w_v"], bias=self._bias(f"{p}_b_v")
+                )
+            else:
+                v_all = h_norm
+            v_heads = v_all.reshape(b_size, seq_len, n_heads, d_h).transpose(0, 2, 1, 3)
         else:
             v_heads = cached_v
 
         if cached_q is None:
-            q_all = int_linear(h_norm, self.params[f"{p}_w_q"])
+            q_all = int_linear(
+                h_norm, self.params[f"{p}_w_q"], bias=self._bias(f"{p}_b_q")
+            )
             q_heads = q_all.reshape(b_size, seq_len, n_heads, d_h).transpose(0, 2, 1, 3)
         else:
             q_heads = cached_q
@@ -549,16 +638,26 @@ class SASPModel:
         w_sum = np.sum(weights, axis=-1, keepdims=True, dtype=np.int64)
         a_q12 = (weights * Q12) // w_sum
         a_delta = (_ATTN_BETA * a_q12 - _ATTN_GAMMA * c_q12) >> 8
-        attn_delta = (np.matmul(a_delta, v_heads) >> 12).transpose(0, 2, 1, 3).reshape(
-            b_size, seq_len, d_model
+        attn_concat = (
+            (np.matmul(a_delta, v_heads) >> 12)
+            .transpose(0, 2, 1, 3)
+            .reshape(b_size, seq_len, d_model)
         )
-        return q_heads, k_heads, v_heads, attn_delta
+        if cfg.use_wv_wo:
+            attn_delta = int_linear(
+                attn_concat, self.params[f"{p}_w_o"], bias=self._bias(f"{p}_b_o")
+            )
+        else:
+            attn_delta = attn_concat
+        return q_heads, k_heads, v_heads, attn_concat, attn_delta
 
     def _head_loss_from_h_final(
         self, h_final: np.ndarray, targets: np.ndarray
     ) -> int:
         """Compute exact integer sequence NLL from `h_final` via `lm_head` + softmax."""
-        logits = int_linear(h_final, self.params["lm_head"])
+        logits = int_linear(
+            h_final, self.params["lm_head"], bias=self._bias("b_lm_head")
+        )
         if self.unigram_bias is not None:
             logits = logits + self.unigram_bias
         probs = deterministic_softmax(logits)
@@ -573,14 +672,10 @@ class SASPModel:
             return True, 0
         n_layers = self.config.n_layers
         for layer in range(n_layers):
-            p = f"layer{layer}"
-            if (
-                f"{p}_w_q" in changed_keys
-                or f"{p}_w_k" in changed_keys
-                or f"{p}_w_ff1" in changed_keys
-                or f"{p}_w_ff2" in changed_keys
-            ):
-                return False, layer
+            prefix = f"layer{layer}_"
+            for key in changed_keys:
+                if key.startswith(prefix):
+                    return False, layer
         return False, n_layers
 
     def build_eval_cache(self, data: bytes) -> EvalCache:
@@ -615,6 +710,7 @@ class SASPModel:
             q_list: list[np.ndarray] = []
             k_list: list[np.ndarray] = []
             v_list: list[np.ndarray] = []
+            attn_concats: list[np.ndarray] = []
             attn_deltas: list[np.ndarray] = []
             mlp_hiddens: list[np.ndarray] = []
             mlp_outs: list[np.ndarray] = []
@@ -623,10 +719,16 @@ class SASPModel:
             for layer in range(cfg.n_layers):
                 p = f"layer{layer}"
                 h_norm = int_rmsnorm(x)
-                q_h, k_h, v_h, attn_delta = self._compute_layer_cache(h_norm, layer)
-                mlp_hidden = int_linear(h_norm, self.params[f"{p}_w_ff1"])
+                q_h, k_h, v_h, attn_concat, attn_delta = self._compute_layer_cache(
+                    h_norm, layer
+                )
+                mlp_hidden = int_linear(
+                    h_norm, self.params[f"{p}_w_ff1"], bias=self._bias(f"{p}_b_ff1")
+                )
                 np.maximum(mlp_hidden, 0, out=mlp_hidden)
-                mlp_out = int_linear(mlp_hidden, self.params[f"{p}_w_ff2"])
+                mlp_out = int_linear(
+                    mlp_hidden, self.params[f"{p}_w_ff2"], bias=self._bias(f"{p}_b_ff2")
+                )
                 x = x + attn_delta + ((_BETA_FF * mlp_out) >> 8)
                 np.clip(x, -_ACT_CLIP, _ACT_CLIP, out=x)
 
@@ -634,6 +736,7 @@ class SASPModel:
                 q_list.append(q_h)
                 k_list.append(k_h)
                 v_list.append(v_h)
+                attn_concats.append(attn_concat)
                 attn_deltas.append(attn_delta)
                 mlp_hiddens.append(mlp_hidden)
                 mlp_outs.append(mlp_out)
@@ -650,6 +753,7 @@ class SASPModel:
                     q_heads=q_list,
                     k_heads=k_list,
                     v_heads=v_list,
+                    attn_concat=attn_concats,
                     attn_delta=attn_deltas,
                     mlp_hidden=mlp_hiddens,
                     mlp_out=mlp_outs,
@@ -698,20 +802,28 @@ class SASPModel:
                     np.clip(x, -_ACT_CLIP, _ACT_CLIP, out=x)
                 else:
                     p = f"layer{layer}"
-                    q_ch = f"{p}_w_q" in changed_keys
-                    k_ch = f"{p}_w_k" in changed_keys
-                    ff1_ch = f"{p}_w_ff1" in changed_keys
-                    ff2_ch = f"{p}_w_ff2" in changed_keys
+                    q_ch = f"{p}_w_q" in changed_keys or f"{p}_b_q" in changed_keys
+                    k_ch = f"{p}_w_k" in changed_keys or f"{p}_b_k" in changed_keys
+                    v_ch = f"{p}_w_v" in changed_keys or f"{p}_b_v" in changed_keys
+                    o_ch = f"{p}_w_o" in changed_keys or f"{p}_b_o" in changed_keys
+                    ff1_ch = f"{p}_w_ff1" in changed_keys or f"{p}_b_ff1" in changed_keys
+                    ff2_ch = f"{p}_w_ff2" in changed_keys or f"{p}_b_ff2" in changed_keys
                     h_norm = chunk.h_norm[layer]
 
-                    if q_ch or k_ch:
+                    if q_ch or k_ch or v_ch:
                         attn_delta = self._shaped_causal_attention(
                             h_norm,
                             layer,
                             last_only=False,
                             cached_q=None if q_ch else chunk.q_heads[layer],
                             cached_k=None if k_ch else chunk.k_heads[layer],
-                            cached_v=chunk.v_heads[layer],
+                            cached_v=None if v_ch else chunk.v_heads[layer],
+                        )
+                    elif o_ch and cfg.use_wv_wo:
+                        attn_delta = int_linear(
+                            chunk.attn_concat[layer],
+                            self.params[f"{p}_w_o"],
+                            bias=self._bias(f"{p}_b_o"),
                         )
                     else:
                         attn_delta = chunk.attn_delta[layer]
@@ -720,7 +832,9 @@ class SASPModel:
                         mlp_out = self._parallel_mlp(h_norm, layer)
                     elif ff2_ch:
                         mlp_out = int_linear(
-                            chunk.mlp_hidden[layer], self.params[f"{p}_w_ff2"]
+                            chunk.mlp_hidden[layer],
+                            self.params[f"{p}_w_ff2"],
+                            bias=self._bias(f"{p}_b_ff2"),
                         )
                     else:
                         mlp_out = chunk.mlp_out[layer]
@@ -776,10 +890,18 @@ class SASPModel:
                 p = f"layer{layer}"
                 if dirty:
                     h_norm = int_rmsnorm(x)
-                    q_h, k_h, v_h, attn_delta = self._compute_layer_cache(h_norm, layer)
-                    mlp_hidden = int_linear(h_norm, self.params[f"{p}_w_ff1"])
+                    q_h, k_h, v_h, attn_concat, attn_delta = self._compute_layer_cache(
+                        h_norm, layer
+                    )
+                    mlp_hidden = int_linear(
+                        h_norm, self.params[f"{p}_w_ff1"], bias=self._bias(f"{p}_b_ff1")
+                    )
                     np.maximum(mlp_hidden, 0, out=mlp_hidden)
-                    mlp_out = int_linear(mlp_hidden, self.params[f"{p}_w_ff2"])
+                    mlp_out = int_linear(
+                        mlp_hidden,
+                        self.params[f"{p}_w_ff2"],
+                        bias=self._bias(f"{p}_b_ff2"),
+                    )
                     x = x + attn_delta + ((_BETA_FF * mlp_out) >> 8)
                     np.clip(x, -_ACT_CLIP, _ACT_CLIP, out=x)
 
@@ -787,41 +909,64 @@ class SASPModel:
                     chunk.q_heads[layer] = q_h
                     chunk.k_heads[layer] = k_h
                     chunk.v_heads[layer] = v_h
+                    chunk.attn_concat[layer] = attn_concat
                     chunk.attn_delta[layer] = attn_delta
                     chunk.mlp_hidden[layer] = mlp_hidden
                     chunk.mlp_out[layer] = mlp_out
                     chunk.x_out[layer] = x
                 else:
-                    q_ch = f"{p}_w_q" in changed_keys
-                    k_ch = f"{p}_w_k" in changed_keys
-                    ff1_ch = f"{p}_w_ff1" in changed_keys
-                    ff2_ch = f"{p}_w_ff2" in changed_keys
+                    q_ch = f"{p}_w_q" in changed_keys or f"{p}_b_q" in changed_keys
+                    k_ch = f"{p}_w_k" in changed_keys or f"{p}_b_k" in changed_keys
+                    v_ch = f"{p}_w_v" in changed_keys or f"{p}_b_v" in changed_keys
+                    o_ch = f"{p}_w_o" in changed_keys or f"{p}_b_o" in changed_keys
+                    ff1_ch = f"{p}_w_ff1" in changed_keys or f"{p}_b_ff1" in changed_keys
+                    ff2_ch = f"{p}_w_ff2" in changed_keys or f"{p}_b_ff2" in changed_keys
                     h_norm = chunk.h_norm[layer]
 
-                    if q_ch or k_ch:
-                        q_h, k_h, v_h, attn_delta = self._compute_layer_cache(
-                            h_norm,
-                            layer,
-                            cached_q=None if q_ch else chunk.q_heads[layer],
-                            cached_k=None if k_ch else chunk.k_heads[layer],
-                            cached_v=chunk.v_heads[layer],
+                    if q_ch or k_ch or v_ch:
+                        q_h, k_h, v_h, attn_concat, attn_delta = (
+                            self._compute_layer_cache(
+                                h_norm,
+                                layer,
+                                cached_q=None if q_ch else chunk.q_heads[layer],
+                                cached_k=None if k_ch else chunk.k_heads[layer],
+                                cached_v=None if v_ch else chunk.v_heads[layer],
+                            )
                         )
                         chunk.q_heads[layer] = q_h
                         chunk.k_heads[layer] = k_h
                         chunk.v_heads[layer] = v_h
+                        chunk.attn_concat[layer] = attn_concat
+                        chunk.attn_delta[layer] = attn_delta
+                    elif o_ch and cfg.use_wv_wo:
+                        attn_delta = int_linear(
+                            chunk.attn_concat[layer],
+                            self.params[f"{p}_w_o"],
+                            bias=self._bias(f"{p}_b_o"),
+                        )
                         chunk.attn_delta[layer] = attn_delta
                     else:
                         attn_delta = chunk.attn_delta[layer]
 
                     if ff1_ch:
-                        mlp_hidden = int_linear(h_norm, self.params[f"{p}_w_ff1"])
+                        mlp_hidden = int_linear(
+                            h_norm,
+                            self.params[f"{p}_w_ff1"],
+                            bias=self._bias(f"{p}_b_ff1"),
+                        )
                         np.maximum(mlp_hidden, 0, out=mlp_hidden)
-                        mlp_out = int_linear(mlp_hidden, self.params[f"{p}_w_ff2"])
+                        mlp_out = int_linear(
+                            mlp_hidden,
+                            self.params[f"{p}_w_ff2"],
+                            bias=self._bias(f"{p}_b_ff2"),
+                        )
                         chunk.mlp_hidden[layer] = mlp_hidden
                         chunk.mlp_out[layer] = mlp_out
                     elif ff2_ch:
                         mlp_out = int_linear(
-                            chunk.mlp_hidden[layer], self.params[f"{p}_w_ff2"]
+                            chunk.mlp_hidden[layer],
+                            self.params[f"{p}_w_ff2"],
+                            bias=self._bias(f"{p}_b_ff2"),
                         )
                         chunk.mlp_out[layer] = mlp_out
                     else:
